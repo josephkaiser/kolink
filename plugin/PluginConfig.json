@@ -1,0 +1,14 @@
+{
+  "name": "KOLink",
+  "desc": "Link a KOReader highlight onto a note page; tap it to reopen KOReader at that passage.",
+  "iconPath": "assets/icon.png",
+  "versionName": "0.1.0",
+  "versionCode": "1",
+  "pluginID": "ecjsb6hetm597g37",
+  "pluginKey": "KOLink",
+  "jsMainPath": "index",
+  "uses-permissions": [
+    "plugin.permission.INTERNET",
+    "plugin.permission.FILE:READ"
+  ]
+}

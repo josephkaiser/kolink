@@ -1,0 +1,361 @@
+package com.kolink.launcher;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.StrictMode;
+import android.util.Log;
+
+import com.facebook.react.bridge.Promise;
+import com.facebook.react.bridge.ReactApplicationContext;
+import com.facebook.react.bridge.ReactContextBaseJavaModule;
+import com.facebook.react.bridge.ReactMethod;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * KOLink's one native module. Two jobs:
+ *  - a link server on 127.0.0.1 (Supernote only hands http links to Android, through the browser):
+ *    a tap on a note-page link reaches here, and we ask KOReader to reopen at the passage;
+ *  - plain file reads of KOReader's export files (Document/KOLink/), which the plugin's JS does
+ *    through this module.
+ */
+public class KOLinkModule extends ReactContextBaseJavaModule {
+    private static final String TAG = "KOLink";
+    static final String KOREADER = "org.koreader.launcher";
+    /** Where KOReader's export patch (2-kolink-export.lua) puts its files, and where we ask it to jump. */
+    static final String EXPORT_DIR = "/storage/emulated/0/Document/KOLink";
+    private final Context ctx;
+    /** Application context, kept statically: the link server thread outlives module instances. */
+    private static volatile Context appCtx;
+
+    public KOLinkModule(ReactApplicationContext c) {
+        super(c);
+        ctx = c.getApplicationContext();
+        appCtx = ctx; // the server thread is static and outlives module instances
+        ensureServer();
+    }
+
+    @Override
+    public String getName() {
+        return "KOLink";
+    }
+
+    // ------------------------------------------------------------ the link server
+    // Supernote opens a note's URL link with Android (VIEW), but only http(s) URLs, which go to the
+    // browser. So KOLink listens on the tablet itself: a link to http://127.0.0.1:PORT/open?path=…&xp=…
+    // reaches here (through the browser), and KOLink asks KOReader to open at the passage.
+    // The server is fully static and independent of this module instance's lifecycle (the host
+    // destroys instances when the plugin view closes; a previous version died with the instance).
+    static final int PORT = 47812; // Margin uses 47811, so the two plugins don't clash
+    private static final Object SERVE_LOCK = new Object();
+    private static boolean serving = false;
+    private static CountDownLatch boundLatch = null;
+
+    /** Starts the server once; safe to call from anywhere, any number of times. Restarts if the
+     *  previous server died (e.g. the host tore down the classloader and took the thread with it). */
+    private static void ensureServer() {
+        synchronized (SERVE_LOCK) {
+            if (serving && serverSocket != null && !serverSocket.isClosed()) {
+                return;
+            }
+            serving = true;
+            boundLatch = new CountDownLatch(1);
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        runServer();
+                    } finally {
+                        synchronized (SERVE_LOCK) {
+                            serving = false;
+                        }
+                    }
+                }
+            }, "kolink-links");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private static volatile ServerSocket serverSocket;
+
+    private static void runServer() {
+        int attempts = 0;
+        while (attempts < 5) {
+            ServerSocket server = null;
+            try {
+                server = new ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"));
+                serverSocket = server;
+                Log.i(TAG, "link server on 127.0.0.1:" + PORT);
+                countDownBound();
+                int fails = 0;
+                while (!server.isClosed()) {
+                    Socket s;
+                    try {
+                        s = server.accept();
+                        fails = 0;
+                    } catch (Throwable e) {
+                        // accept failing repeatedly means the socket was closed under us (e.g. the
+                        // host tore down the classloader): give up instead of spinning forever
+                        if (++fails >= 3 || server.isClosed()) {
+                            Log.w(TAG, "link server stopped after repeated accept failures", e);
+                            break;
+                        }
+                        Log.w(TAG, "accept failed, continuing", e);
+                        continue;
+                    }
+                    try {
+                        handle(s);
+                    } catch (Throwable e) {
+                        Log.e(TAG, "link request failed", e);
+                    } finally {
+                        try {
+                            s.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                return; // closed intentionally
+            } catch (Throwable e) {
+                Log.e(TAG, "link server attempt " + (attempts + 1) + " failed", e);
+                countDownBound(); // release waiters with no port
+                attempts++;
+                try {
+                    Thread.sleep(1000L * attempts);
+                } catch (InterruptedException ie) {
+                    break;
+                }
+            } finally {
+                if (server != null) {
+                    try {
+                        server.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        synchronized (SERVE_LOCK) {
+            serving = false;
+        }
+    }
+
+    private static void countDownBound() {
+        synchronized (SERVE_LOCK) {
+            if (boundLatch != null) {
+                boundLatch.countDown();
+            }
+        }
+    }
+
+    /** Resolves the port once the link server is actually listening (0 if it failed to start). */
+    @ReactMethod
+    public void linkServer(final Promise p) {
+        ensureServer();
+        final CountDownLatch latch = boundLatch;
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    if (latch != null) {
+                        latch.await(5, TimeUnit.SECONDS);
+                    }
+                } catch (InterruptedException e) {
+                    // fall through and report what we have
+                }
+                p.resolve(latch != null && latch.getCount() == 0 ? PORT : 0);
+            }
+        }, "kolink-port");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void handle(Socket s) throws Exception {
+        s.setSoTimeout(5000);
+        InputStream in = s.getInputStream();
+        String requestLine = readLine(in);
+        // consume any headers already sent, so closing doesn't cause a TCP RST
+        String hdr;
+        int n = 0;
+        while ((hdr = readLine(in)) != null && !hdr.isEmpty() && n++ < 32) { /* discard */ }
+        String[] parts = requestLine.trim().split(" ");
+        String target = parts.length > 1 ? parts[1] : "/";
+        String path = "", xp = "";
+        int page = -1;
+        int q = target.indexOf('?');
+        if (q >= 0) {
+            for (String kv : target.substring(q + 1).split("&")) {
+                int eq = kv.indexOf('=');
+                if (eq < 0) continue;
+                String k = kv.substring(0, eq), v = URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
+                if (k.equals("path")) path = v;
+                else if (k.equals("xp")) xp = v;
+                else if (k.equals("page")) try { page = Integer.parseInt(v); } catch (NumberFormatException e) { /* none */ }
+            }
+        }
+        String msg;
+        boolean book = path.startsWith("/storage/") && !path.contains("..") && isReadableBook(path);
+        if (target.startsWith("/open") && book) {
+            try {
+                open(path, xp, page);
+                msg = "<html><head><meta name=viewport content='width=device-width'></head>"
+                        + "<body style='font:40px sans-serif;margin:80px'>Opening in KOReader…"
+                        + "<script>setTimeout(function(){if(history.length>1)history.back();else window.close();},1500);</script>"
+                        + "</body></html>";
+            } catch (Throwable e) {
+                msg = "Couldn't open it: " + e.getMessage();
+            }
+        } else {
+            msg = "KOLink: nothing to open.";
+        }
+        byte[] b = msg.getBytes(StandardCharsets.UTF_8);
+        OutputStream out = s.getOutputStream();
+        out.write(("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + b.length
+                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(b);
+        out.flush();
+    }
+
+    private static String readLine(InputStream in) throws Exception {
+        StringBuilder b = new StringBuilder();
+        int c;
+        while ((c = in.read()) >= 0) {
+            if (c == '\n') break;
+            if (c != '\r') b.append((char) c);
+        }
+        return b.toString();
+    }
+
+    // ------------------------------------------------------------ KOReader
+    @ReactMethod
+    public void hasKOReader(Promise p) {
+        try {
+            ctx.getPackageManager().getPackageInfo(KOREADER, 0);
+            p.resolve(true);
+        } catch (PackageManager.NameNotFoundException e) {
+            p.resolve(false);
+        } catch (Throwable t) {
+            p.resolve(false);
+        }
+    }
+
+    /** File types KOReader can open that a note link may point at. */
+    private static boolean isReadableBook(String path) {
+        String n = path.toLowerCase();
+        return n.matches(".*\\.(epub|pdf|mobi|azw|azw3|fb2|djvu|djv|cbz|cbr|txt|md|xhtml|htm|html|chm|zip)$");
+    }
+
+    private static void open(String path, String xpointer, int page) throws Exception {
+        File book = new File(path);
+        if (!book.isFile()) {
+            throw new Exception("the book isn't on the tablet");
+        }
+        // Ask KOReader (through its export patch) to open at this passage: it reads Document/KOLink/goto.lua
+        writeGoto(book, xpointer, page);
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(Uri.fromFile(book), mimeFor(path));
+        i.setPackage(KOREADER);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        // a file:// Uri leaving the app trips StrictMode on targetSdk >= 24; KOReader reads the path itself
+        StrictMode.VmPolicy old = StrictMode.getVmPolicy();
+        StrictMode.setVmPolicy(new StrictMode.VmPolicy.Builder().build());
+        try {
+            appCtx.startActivity(i);
+        } finally {
+            StrictMode.setVmPolicy(old);
+        }
+        Log.i(TAG, "opened " + path + " at " + xpointer + " page " + page);
+    }
+
+    private static String mimeFor(String path) {
+        String n = path.toLowerCase();
+        if (n.endsWith(".pdf")) return "application/pdf";
+        if (n.endsWith(".epub")) return "application/epub+zip";
+        if (n.endsWith(".mobi") || n.endsWith(".azw") || n.endsWith(".azw3")) return "application/x-mobipocket-ebook";
+        if (n.endsWith(".fb2")) return "application/x-fictionbook+xml";
+        if (n.endsWith(".djvu") || n.endsWith(".djv")) return "image/vnd.djvu";
+        if (n.endsWith(".cbz") || n.endsWith(".cbr")) return "application/vnd.comicbook+zip";
+        if (n.endsWith(".zip")) return "application/zip";
+        if (n.endsWith(".chm")) return "application/vnd.ms-htmlhelp";
+        return "*/*";
+    }
+
+    // ------------------------------------------------------------ KOReader's export files
+    /** Reads a file on the tablet as text (KOReader's history.txt, index.txt, an export file). */
+    @ReactMethod
+    public void readFile(String path, Promise p) {
+        try {
+            File f = new File(path);
+            if (!f.isFile()) {
+                p.reject("missing", "No such file: " + path);
+                return;
+            }
+            p.resolve(read(f));
+        } catch (Throwable t) {
+            p.reject("failed", String.valueOf(t.getMessage() != null ? t.getMessage() : t));
+        }
+    }
+
+    /**
+     * Leaves a jump request for KOReader: Document/KOLink/goto.lua, which the export patch reads when
+     * the book opens (it then deletes the file, whether or not the jump worked). Carries the current
+     * time so the patch can ignore requests that fire long after the tap.
+     */
+    private static void writeGoto(File book, String xpointer, int page) throws Exception {
+        File dir = new File(EXPORT_DIR);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new Exception("Can't create " + EXPORT_DIR + " (is KOLink's KOReader patch installed?)");
+        }
+        StringBuilder b = new StringBuilder("return {\n  book = ");
+        b.append(luaString(book.getAbsolutePath())).append(",\n");
+        if (xpointer != null && !xpointer.isEmpty()) {
+            b.append("  xp = ").append(luaString(xpointer)).append(",\n");
+        }
+        if (page >= 0) {
+            b.append("  page = ").append(page + 1).append(",\n");
+        }
+        b.append("  time = ").append(System.currentTimeMillis() / 1000).append(",\n");
+        b.append("}\n");
+        File goto_file = new File(dir, "goto.lua");
+        try (FileOutputStream out = new FileOutputStream(goto_file)) {
+            out.write(b.toString().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static String luaString(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                default: b.append(c);
+            }
+        }
+        return b.append('"').toString();
+    }
+
+    private static String read(File f) throws Exception {
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[(int) f.length()];
+            int n = 0;
+            while (n < b.length) {
+                int r = in.read(b, n, b.length - n);
+                if (r < 0) break;
+                n += r;
+            }
+            return new String(b, 0, n, StandardCharsets.UTF_8);
+        }
+    }
+}

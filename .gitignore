@@ -1,0 +1,5 @@
+node_modules/
+plugin/build/
+plugin/native/out/
+.DS_Store
+*.log

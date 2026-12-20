@@ -1,0 +1,23 @@
+# AI notes: facts learned the hard way (loaded into every nvim AI chat here)
+
+- The tablet is on adb (`adb devices`). Check paths and files on it before building on them.
+- Supernote firmware blocks plugins from sdcard paths outside a whitelist ("not allowed to access sdcard path outside whitelist"). `Document/`, `Note/` and `MyStyle/` are allowed; `/sdcard/koreader/` is not.
+- Declaring FILE:READ in PluginConfig.json isn't enough: call `PluginManager.requestPermission('plugin.permission.FILE:READ')` at run time. FILE:WRITE came back -1 (refused) on 2026-12-14.
+- This KOReader keeps everything under `/sdcard/koreader/`: `history.lua` and the per-book sidecars in `docsettings/storage/emulated/0/Document/<path>.sdr/metadata.<ext>.lua`. There are no `.sdr` folders next to the books, so scanning `Document/` for them finds nothing.
+- KOReader user patches already run on this tablet: `/sdcard/koreader/patches/2-*.lua` (3 there). A patch can export data into `Document/`, which plugins can read.
+- Install: `adb push plugin/build/outputs/KOLink.snplg /sdcard/MyStyle/`, then update the plugin on the tablet. Plugin JS logs: `adb logcat -d | grep ReactNativeJS`.
+- Metro can reuse a stale bundle: `rm -rf build/generated/KOLink.bundle` before `npm run build`, then grep the bundle for the change.
+- KOReader patch `/sdcard/koreader/patches/2-kolink-export.lua` exports to `/sdcard/Document/KOLink/`: `history.txt`, and `<book>.lua` per book with highlights. Source of truth is now in this repo: `koreader-patches/2-kolink-export.lua`; push with `adb push koreader-patches/2-kolink-export.lua /sdcard/koreader/patches/`. Restart KOReader after pushing it: `am force-stop org.koreader.launcher`, then open it on the tablet.
+- Lua patterns: `%r` is NOT a carriage-return escape (only %a%c%d%g%l%p%s%u%w%x are); inside `[...]` it means literal "r". Use `[\r\n]` for CR/LF, never `[%r\n]` — that silently deletes every "r" from text.
+- The export patch scans all sidecars under `/sdcard/koreader/docsettings/` at startup and exports every book with highlights (books highlighted days ago get their export without being reopened).
+- ReaderUI.init consumes postReaderReadyCallback itself and nils it; a patch must not register into it after init returns. The goto request is handled directly after orig_init() returns instead.
+- Testing KOReader via adb: `am start -n org.koreader.launcher/.MainActivity` starts the app; opening a book needs a VIEW intent with the file URI. KOReader logs appear as tag `KOReader` in logcat.
+- The plugin parses `<book>.lua` with its own Lua-table reader (`plugin/src/lua.ts`), not JSON. It must handle identifier keys (`book = ...`), `nil` values, and `%q` byte escapes (`\ddd`, `\xHH`). Test off-device: `cd plugin && npm run test:lua` (uses exports pulled to `/tmp/kolink-dbg/KOLink/`). A parse failure shows in the KOLink panel as "Unexpected ..." on the error screen.
+- Syntax-check the Lua patch without a device: `/opt/homebrew/opt/luajit/bin/luajit -bl koreader-patches/2-kolink-export.lua /dev/null`.
+- The export patch writes `index.txt` (`path<TAB>exportfile`) into Document/KOLink; TS looks the export file up there instead of deriving the name itself (Lua counts bytes, TS counts characters — they disagree on non-ASCII titles). Export files are `<safe>-<djb2 hash of path>.lua`.
+- Picker loading UX: keep the current screen visible while fetching (a `busy` flag) instead of swapping to a placeholder, so the empty-history message can never flash before data arrives; only the very first load shows "Loading…".
+- The plugin host destroys React module instances when the plugin view closes; anything the native module starts (the link server thread) must be static and outlive the instance, or it dies with the instance (observed 2026-12-16: "link server stopped: Socket closed" right after insert).
+- sn-plugin-lib has no API to insert a link as a movable/resizable object: `insertTextLink` is inline text only, and `insertText` (text box) has no URL field. Link styles: 0=underline, 1=solid border, 2=dashed border.
+- Verified end-to-end on the tablet (2026-12-16): patch writes index.txt + hashed exports; goto.lua jump works ("jumped to requested position" in KOReader logcat, file deleted after); screenshot of tablet via `adb exec-out screencap -p > /tmp/x.png` then view it.
+- KOReader restores its last book (READING-GUIDE.epub) on cold start even when given a VIEW intent for another file, so test jumps against the restored book or force-stop first.
+- Export hash suffixes can be shorter than 8 hex digits (leading zeros stripped by %x), so don't match filenames with `[0-9a-f]{8}` patterns.
