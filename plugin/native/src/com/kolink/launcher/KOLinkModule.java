@@ -63,15 +63,19 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
     private static final Object SERVE_LOCK = new Object();
     private static boolean serving = false;
     private static CountDownLatch boundLatch = null;
+    private static boolean watchdogStarted = false;
 
     /** Starts the server once; safe to call from anywhere, any number of times. Restarts if the
      *  previous server died (e.g. the host tore down the classloader and took the thread with it). */
     private static void ensureServer() {
         synchronized (SERVE_LOCK) {
+            startWatchdog();
             if (serving && serverSocket != null && !serverSocket.isClosed()) {
                 return;
             }
             serving = true;
+            final Object gen = new Object(); // marks this server generation; see the thread's finally
+            currentGen = gen;
             boundLatch = new CountDownLatch(1);
             Thread t = new Thread(new Runnable() {
                 public void run() {
@@ -79,7 +83,9 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
                         runServer();
                     } finally {
                         synchronized (SERVE_LOCK) {
-                            serving = false;
+                            if (currentGen == gen) {
+                                serving = false;
+                            }
                         }
                     }
                 }
@@ -89,7 +95,40 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         }
     }
 
+    /** The host closes the server socket when the plugin view opens or closes (observed on the
+     *  Nomad: "Socket closed" on accept right at those moments). A watchdog re-binds within
+     *  seconds, so a tap on a link always finds the server listening. */
+    private static void startWatchdog() {
+        if (watchdogStarted) {
+            return;
+        }
+        watchdogStarted = true;
+        Thread w = new Thread(new Runnable() {
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(2000L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    boolean alive;
+                    synchronized (SERVE_LOCK) {
+                        alive = serving && serverSocket != null && !serverSocket.isClosed();
+                    }
+                    if (!alive) {
+                        Log.i(TAG, "link server watchdog: restarting");
+                        ensureServer();
+                    }
+                }
+            }
+        }, "kolink-watchdog");
+        w.setDaemon(true);
+        w.start();
+    }
+
     private static volatile ServerSocket serverSocket;
+    /** Identity of the current server generation, so a dying old thread can't clear `serving`. */
+    private static volatile Object currentGen;
 
     private static void runServer() {
         int attempts = 0;

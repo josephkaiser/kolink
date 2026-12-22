@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { recentBooks, highlights, type HistoryEntry, type Highlight } from './koreader';
 import { writeLink } from './links';
+import { BUILD_STAMP } from './buildStamp';
 
 type Screen =
   | { name: 'books'; books: HistoryEntry[] }
@@ -175,8 +176,11 @@ function Card({
       <Pressable style={styles.dismiss} onPress={onClose} />
       <View style={styles.card}>
         <View style={styles.header}>
-          {headerLeft ?? <Text style={styles.title}>{title}</Text>}
-          {headerLeft ? <Text style={styles.title}>{title}</Text> : null}
+          <View style={styles.titleRow}>
+            {headerLeft ?? <Text style={styles.title}>{title}</Text>}
+            {headerLeft ? <Text style={styles.title}>{title}</Text> : null}
+            <Text style={styles.stamp}>{BUILD_STAMP}</Text>
+          </View>
           <Pressable onPress={onClose} hitSlop={16}>
             <Text style={styles.close}>✕</Text>
           </Pressable>
@@ -209,6 +213,8 @@ const styles = StyleSheet.create({
   },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 12 },
   title: { fontSize: 20, fontWeight: '700', color: '#000', flexShrink: 1 },
+  titleRow: { flexDirection: 'row', alignItems: 'baseline', gap: 8, flexShrink: 1 },
+  stamp: { fontSize: 12, color: '#555' },
   close: { fontSize: 26, color: '#000', paddingHorizontal: 8 },
   scroll: { flexGrow: 0, flexShrink: 1 },
   body: { fontSize: 22, lineHeight: 32, color: '#000' },

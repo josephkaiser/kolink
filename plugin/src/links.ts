@@ -3,7 +3,7 @@
 // reaches that server, which leaves a jump request for KOReader and opens the book at the passage.
 import { Dimensions } from 'react-native';
 import { NativeModules } from 'react-native';
-import { PluginCommAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
+import { PluginCommAPI, PluginManager } from 'sn-plugin-lib';
 import type { Highlight } from './koreader';
 
 const log = (...a: any[]) => console.log('KOLink link:', ...a);
@@ -34,6 +34,8 @@ export async function hasKOReader(): Promise<boolean> {
 export async function ensureFilePermissions(): Promise<void> {
   const wants: [string, string][] = [
     ['plugin.permission.FILE:READ', "KOLink reads KOReader's reading history and highlights."],
+    // insertPageElements (writing the link element onto the note page) needs FILE:WRITE
+    ['plugin.permission.FILE:WRITE', 'KOLink writes the link onto your note page.'],
   ];
   for (const [p, desc] of wants) {
     try {
@@ -82,43 +84,71 @@ export async function writeLink(book: string, h: Highlight): Promise<void> {
   // the screen, since sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...)
   const sw = Math.max(Dimensions.get('window').width, Dimensions.get('screen').width);
   const sh = Math.max(Dimensions.get('window').height, Dimensions.get('screen').height);
-  let rect = { left: 80, top: 200, right: Math.min(1200, sw - 80), bottom: Math.min(260, sh - 80) };
+  let rect = {
+    left: 80,
+    top: 200,
+    right: Math.round(Math.min(1200, sw - 80)),
+    bottom: Math.round(Math.min(260, sh - 80)),
+  };
   try {
     const g: any = await PluginCommAPI.getLassoRect();
     const r = g?.success ? g.result : null;
     if (r && typeof r.left === 'number' && r.bottom - r.top > 10) {
-      const left = Math.min(Math.max(r.left, 0), sw - 200);
-      const right = Math.min(Math.max(r.right, left + 200), sw - 40);
-      const top = Math.min(r.bottom + 16, sh - 120);
-      rect = { left, top, right, bottom: Math.min(top + 90, sh - 40) };
+      // sn-plugin-lib's RectSchema requires integer pixels; the lasso can report fractions
+      const left = Math.round(Math.min(Math.max(r.left, 0), sw - 200));
+      const right = Math.round(Math.min(Math.max(r.right, left + 200), sw - 40));
+      const top = Math.round(Math.min(r.bottom + 16, sh - 120));
+      rect = { left, top, right, bottom: Math.round(Math.min(top + 90, sh - 40)) };
     }
   } catch {
     // no lasso: use the default spot
   }
-  const label = truncateLabel(h.text, 80);
-  const res: any = await PluginNoteAPI.insertTextLink({
-    linkType: 4,
+  const label = h.text; // full highlight text: no truncation, no quotes, no citation
+  // Insert as a real TYPE_LINK element (not inline text): elements can be selected and moved,
+  // like stickers, instead of being fixed in place.
+  const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
+  log('createElement ->', JSON.stringify(created && { success: created.success, uuid: created.result?.uuid }));
+  if (!created?.success || !created.result?.uuid) {
+    throw new Error(created?.error?.message || 'createElement failed.');
+  }
+  const el: any = created.result;
+  const pageRes: any = await PluginCommAPI.getCurrentPageNum();
+  const page = typeof pageRes?.result === 'number' ? pageRes.result : 0;
+  el.pageNum = page;
+  el.layerNum = 0; // links are main-layer only
+  el.link = {
+    category: 0, // text link
+    X: rect.left,
+    Y: rect.top,
+    width: rect.right - rect.left,
+    height: rect.bottom - rect.top,
+    page,
+    num: 0,
+    index: 0,
+    style: 0, // 0=solid underline (no border box), 1=solid border, 2=dashed border
+    linkType: 4, // URL
     destPath: url,
     destPage: 0,
-    style: 1, // 0=solid underline, 1=solid border, 2=dashed border
-    rect,
-    fontSize: 28,
+    fontSize: 28, // without this the link renders with no visible text
     fullText: label,
     showText: label,
-    isItalic: 0,
-  });
-  log('link ->', JSON.stringify(res));
-  if (res && res.success === false) {
-    throw new Error(res.error?.message || 'Supernote refused the link.');
+    italic: 0,
+  };
+  const ins: any = await PluginCommAPI.insertPageElements([el], page);
+  log('insertPageElements ->', JSON.stringify(ins));
+  if (ins && ins.success === false) {
+    throw new Error(ins.error?.message || 'Supernote refused the link.');
   }
-}
-
-/** Cut at a character (not surrogate half) boundary, preferring a word boundary. */
-function truncateLabel(s: string, max: number): string {
-  const chars = Array.from(s);
-  if (chars.length <= max) return s;
-  let cut = chars.slice(0, max - 1).join('');
-  const sp = cut.lastIndexOf(' ');
-  if (sp > max / 2) cut = cut.slice(0, sp);
-  return cut + '…';
+  // leave the link selected (like a freshly drawn sticker): lasso the area it was inserted into
+  try {
+    const sel: any = await PluginCommAPI.lassoElements(rect);
+    log('lasso after insert ->', JSON.stringify(sel));
+    if (sel?.success) {
+      const els: any = await PluginCommAPI.getLassoElements();
+      const list = Array.isArray(els?.result) ? els.result : [];
+      log('lassoed elements:', list.length, JSON.stringify(list.map((e: any) => ({ type: e.type, numInPage: e.numInPage }))));
+    }
+  } catch (e: any) {
+    log('lasso after insert failed:', e?.message || e);
+  }
 }

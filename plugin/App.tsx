@@ -5,6 +5,7 @@
 import React, { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { PluginManager } from 'sn-plugin-lib';
+import { BUILD_STAMP } from './src/buildStamp';
 import { subscribe } from './src/bus';
 import Picker from './src/Picker';
 import { ensureFilePermissions, hasKOReader } from './src/links';
@@ -18,6 +19,7 @@ export default function App(): React.JSX.Element {
     () =>
       subscribe(job => {
         if (job.kind === 'pick') {
+          console.log('KOLink build', BUILD_STAMP);
           hasKOReader().then(async ok => {
             if (ok) {
               await ensureFilePermissions();

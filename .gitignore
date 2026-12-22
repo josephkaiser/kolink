@@ -1,5 +1,6 @@
 node_modules/
 plugin/build/
 plugin/native/out/
+plugin/src/buildStamp.ts
 .DS_Store
 *.log

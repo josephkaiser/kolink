@@ -21,3 +21,11 @@
 - Verified end-to-end on the tablet (2026-12-16): patch writes index.txt + hashed exports; goto.lua jump works ("jumped to requested position" in KOReader logcat, file deleted after); screenshot of tablet via `adb exec-out screencap -p > /tmp/x.png` then view it.
 - KOReader restores its last book (READING-GUIDE.epub) on cold start even when given a VIEW intent for another file, so test jumps against the restored book or force-stop first.
 - Export hash suffixes can be shorter than 8 hex digits (leading zeros stripped by %x), so don't match filenames with `[0-9a-f]{8}` patterns.
+- sn-plugin-lib insertTextLink requires integer left/top/right/bottom in rect (RectSchema); getLassoRect can return fractional pixels — round before passing.
+- insertTextLink style 1 draws a border box; style 0 is underline only. To leave an inserted element selected (like stickers), call PluginCommAPI.lassoElements(rect) after inserting.
+- Stickers cannot carry a URL (insertSticker takes only a path); text links via insertTextLink are inline and not draggable even after lassoElements. Try TYPE_LINK element (createElement(600) + insertPageElements) for movable links.
+- The plugin host closes the link server's socket when the plugin view opens/closes; a watchdog thread in KOLinkModule re-binds within ~2s ("link server watchdog: restarting"), so taps always find the port listening. Verified 2026-12-22: all three tap cases work (KOReader closed / open on another book / open on the same book).
+- `adb shell 'grep bb44 /proc/net/tcp'` can miss a listener that is actually up (nc to 127.0.0.1:47812 got an HTTP response while grep found nothing); test the port with `toybox nc -w 2 127.0.0.1 47812` instead of trusting /proc/net/tcp.
+- KOReader refuses a VIEW intent for a new book while one is already open ("ReaderUI instance mismatch"); force-stop KOReader first (`am force-stop org.koreader.launcher`) before opening a different book for testing.
+- Note files are binary (.note format), so you can't grep the stored link URL out of them; verify links via logcat (KOLink "opened ..." line) instead.
+- Settings → Apps → Plugins install path on the Nomad: launch with `adb shell am start -n com.ratta.settings/.SettingsActivity`, then navigate to Apps → Plugins (the sidebar swipe gesture is unreliable — it resumes KOReader instead).
