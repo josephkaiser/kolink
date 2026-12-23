@@ -33,7 +33,7 @@ const LEFT_MARGIN = 150;
 const RIGHT_MARGIN = 90;
 // A link draws its chain icon over the right end of its own box (~40px, measured on the Nomad):
 // the box is widened by this much so the icon sits past the text, not over it.
-const LINK_ICON_W = 56;
+const LINK_ICON_W = 76; // the icon plus a clear gap before it (56 left only ~20px)
 // A text box sets its text ~18px in from its rect (measured on the Nomad); the source lines up with the text, not the rect.
 const TEXT_INSET = 18;
 
