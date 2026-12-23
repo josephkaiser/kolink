@@ -14,24 +14,17 @@ Items are ordered by severity in each section. `file:line` refers to the code as
   Fix: in the patch, write `xp` only when `a.page`/`pos0` is a string (EPUB) and `page` only when `a.page`
   is a number (PDF). In TS, read `a.page` for the page and `a.xp` for the xpointer, and drop the
   guessing from `pos`.
-- [ ] **`Event` is never required in the patch.** `2-kolink-export.lua:160` calls `Event:new("GotoPage", …)`
-  but there's no `local Event = require("ui/event")`. The error is caught by `pcall`, so page jumps fail
-  without any message.
-- [ ] **Export file name differs between Lua and TS for non-ASCII titles.** Lua `safeName`
-  (`2-kolink-export.lua:54`) works on bytes: `é` becomes `__` and the 60-character limit counts bytes.
-  TS `exportFile` (`koreader.ts:63`) works on UTF-16 code units: `é` becomes `_`. The two extension
-  patterns also differ (`%.[%w]+$` vs `\.[^.]*$`). Any book with an accented, Cyrillic or CJK name
-  shows "No highlights".
-  Fix: write the export name into the data instead of computing it twice. Either add an `index.txt`
-  (`path<TAB>exportfile`) or add an export-file column to `history.txt`, and have TS look it up.
-- [ ] **Export names collide.** `Foo.epub` and `Foo.pdf`, the same file name in two folders, and two long
-  titles that share their first 60 characters all map to the same `<name>.lua`. The plugin then shows
-  the other book's highlights. Add a short hash of the full path to the name. In `highlights()`, check
-  `meta.book === book` and refuse the file if they differ.
-- [ ] **Deleting the last highlight leaves a stale export.** `collectAnnotations` returns `nil` when there
-  are no annotations, and `exportBook` then returns without writing anything, so the old `<book>.lua`
-  stays and the picker keeps showing deleted highlights. When a book has no annotations, write an
-  empty export or `os.remove` the file.
+- [x] **`Event` is never required in the patch.** Fixed: the patch now requires `ui/event` up front
+  (`2-kolink-export.lua:33-36`) and logs a warning if it can't be loaded. (code only)
+- [x] **Export file name differs between Lua and TS for non-ASCII titles.** Fixed: the patch writes
+  `index.txt` (`path<TAB>exportfile`) and TS looks the export file up there instead of recomputing
+  the name (`koreader.ts:80-82`). (code only; covered by `test-naming.lua`)
+- [x] **Export names collide.** Fixed: export files are `<safe>-<hash>.lua` (djb2 hash of the full
+  path) and TS looks them up via `index.txt`. Unit test `koreader-patches/test-naming.lua` covers
+  same-name books in different folders, long shared prefixes and non-ASCII titles. (18 checks pass)
+- [ ] **Deleting the last highlight leaves a stale export.** Cleanup now also removes the file from
+  disk when the exports table is empty (`bf5d863`). Needs a manual test on the tablet: add a
+  highlight to a book that has none, then delete it, and check the export file disappears.
 - [x] **The picker shows "No reading history found" while it loads.** The loading state is
   `{ name: 'books', books: [] }` (`Picker.tsx:18`, `:27`), which renders the empty-history message
   (`Picker.tsx:56`). You see it on first open and again after every book tap. On e-ink that means an
@@ -57,19 +50,18 @@ Items are ordered by severity in each section. `file:line` refers to the code as
 
 ## Jump (goto.lua) robustness
 
-- [ ] **Old jump requests fire later.** `goto.lua` has no timestamp, and it is deleted only after a
-  successful jump. Suppose a tap happens and KOReader doesn't reinit (the book was already open, or the
-  intent was dropped), or the jump fails. The next time that book is opened by hand, days later, it
-  jumps to the old passage. Write `time = os.time()` in `writeGoto` and ignore requests older than
-  about 60 seconds. Delete the file whether or not the jump worked.
-- [ ] **Tapping a link to the book that's already open.** Check on the device whether the VIEW intent
-  re-runs `ReaderUI.init` for the book that's already open. If it doesn't, nothing reads `goto.lua`.
-  A hook on `ReaderUI:onResume` (or on the Android resume event) could pick it up.
-- [ ] **Move to the reader, not just the document.** `ui.document:gotoXPointer` (`:158`) moves the
-  document but skips ReaderRolling's state and the location stack. Prefer
-  `ui:handleEvent(Event:new("GotoXPointer", xp, xp))` and add the current location to
-  `ui.link`'s stack first, so Back returns to where the user was. Consider deferring with
-  `UIManager:nextTick` so nothing that runs later in startup overrides the jump.
+- [x] **Old jump requests fire later.** Fixed: `writeGoto` writes `time = os.time()` and the patch
+  ignores requests older than `GOTO_MAX_AGE = 60` seconds; the file is deleted whether or not the
+  jump worked. Verified on device: a stale request logged "goto request too old, ignoring" and no
+  jump happened. Also written atomically (temp+rename).
+- [x] **Tapping a link to the book that's already open.** Verified on device: KOReader re-runs the
+  goto handling for the already-open book; 6/6 taps (3 Meditations + 3 Aeneid) jumped with the book
+  already open ("jumped to requested position" in logcat).
+- [ ] **Move to the reader, not just the document.** The patch now uses
+  `ui:handleEvent(Event:new("GotoXPointer", xp, xp))` instead of `document:gotoXPointer`, but it does
+  not yet push the current location onto `ui.link`'s stack, so Back may not return to where the user
+  was. Consider deferring with `UIManager:nextTick` so nothing that runs later in startup overrides
+  the jump.
 
 ## Performance
 
