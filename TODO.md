@@ -112,9 +112,12 @@ Items are ordered by severity in each section. `file:line` refers to the code as
   page that runs `history.back()` or `window.close()`, or a 204. Also read and discard the request
   headers before closing: closing with unread input can cause a TCP RST, which some browsers show as an
   error.
-- [ ] **Anything on the device can open books.** Any app, and any web page through
+- [x] **Anything on the device can open books.** Any app, and any web page through
   `<img src=http://127.0.0.1:47812/open?...>`, can make KOReader open any book and write `goto.lua`.
-  The risk is low, but consider a per-install random token in the URL that the server checks.
+  (Dec 2026: web pages are refused by their headers, see `fromWebPage`; verified on the Nomad: a tapped
+  link sends sec-fetch-site=none / dest=document and opens, while an image, a fetch and a page redirect
+  from another page were all refused. Other apps on the tablet aren't blocked: the owner decided a key
+  in every link isn't worth it, as everything on the device is theirs.)
 - [ ] **Dead code:** `openInKOReader` and `listDir` aren't called from JS. Remove them, or note why
   they're kept.
 - [ ] Stale comments: `open()`/`openInKOReader` say they return "the sidecar written", and the class

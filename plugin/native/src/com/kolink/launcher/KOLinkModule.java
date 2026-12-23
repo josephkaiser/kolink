@@ -200,10 +200,20 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         // Log every incoming request up front, before any parsing or opening, so that an empty
         // logcat genuinely means no request reached the server (rather than one that failed later).
         Log.i(TAG, "request from " + s.getRemoteSocketAddress() + ": " + requestLine);
-        // consume any headers already sent, so closing doesn't cause a TCP RST
-        String hdr;
+        // read the headers (also so closing doesn't cause a TCP RST); a few say who's asking
+        String hdr, fetchSite = "", fetchDest = "", origin = "", referer = "";
         int n = 0;
-        while ((hdr = readLine(in)) != null && !hdr.isEmpty() && n++ < 32) { /* discard */ }
+        while ((hdr = readLine(in)) != null && !hdr.isEmpty() && n++ < 32) {
+            int c = hdr.indexOf(':');
+            if (c < 0) continue;
+            String k = hdr.substring(0, c).trim().toLowerCase(), v = hdr.substring(c + 1).trim();
+            if (k.equals("sec-fetch-site")) fetchSite = v.toLowerCase();
+            else if (k.equals("sec-fetch-dest")) fetchDest = v.toLowerCase();
+            else if (k.equals("origin")) origin = v;
+            else if (k.equals("referer")) referer = v;
+        }
+        Log.i(TAG, "headers: sec-fetch-site=" + fetchSite + " sec-fetch-dest=" + fetchDest
+                + " origin=" + origin + " referer=" + referer);
         String[] parts = requestLine.trim().split(" ");
         String target = parts.length > 1 ? parts[1] : "/";
         String path = "", xp = "";
@@ -222,7 +232,11 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         String msg;
         boolean book = path.startsWith("/storage/") && !path.contains("..") && isReadableBook(path);
         OutputStream out = s.getOutputStream();
-        if (target.startsWith("/open") && book) {
+        if (target.startsWith("/open") && fromWebPage(fetchSite, fetchDest, origin, referer)) {
+            Log.w(TAG, "refused: asked for by a web page, not a tapped link");
+            out.write(("HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+        } else if (target.startsWith("/open") && book) {
             try {
                 open(path, xp, page);
                 // Redirect instead of serving a page: einkbro keeps its task alive after the tab
@@ -246,6 +260,20 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
             writeResponse(out, msg);
         }
         out.flush();
+    }
+
+    /** A link tapped on a note page reaches the browser from outside it: a page load of its own,
+     *  with no page behind it. A web page that points at this address (a hidden image, a script, a
+     *  redirect) shows itself in the headers browsers add: what it's for (an image, not a page),
+     *  where it came from (another site) or the page that asked. Any of those: not ours. A header
+     *  that isn't sent says nothing either way, so older browsers still work. */
+    static boolean fromWebPage(String fetchSite, String fetchDest, String origin, String referer) {
+        String self = "http://127.0.0.1:" + PORT;
+        if (!fetchSite.isEmpty() && !fetchSite.equals("none") && !fetchSite.equals("same-origin")) return true;
+        if (!fetchDest.isEmpty() && !fetchDest.equals("document")) return true;
+        if (!origin.isEmpty() && !origin.equals(self)) return true;
+        if (!referer.isEmpty() && !referer.startsWith(self + "/")) return true;
+        return false;
     }
 
     private static void writeResponse(OutputStream out, String msg) throws Exception {
