@@ -5,6 +5,7 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { PluginCommAPI } from 'sn-plugin-lib';
 import { recentBooks, highlights, type HistoryEntry, type Highlight } from './koreader';
 import { writeLink } from './links';
 import { BUILD_STAMP } from './buildStamp';

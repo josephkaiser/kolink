@@ -1,9 +1,8 @@
 // The link written on a note page: Supernote hands only http(s) URLs to Android, through the browser,
 // so the link points at KOLink's own little server on the tablet (see native/KOLinkModule.java). A tap
 // reaches that server, which leaves a jump request for KOReader and opens the book at the passage.
-import { Dimensions } from 'react-native';
 import { NativeModules } from 'react-native';
-import { PluginCommAPI, PluginManager } from 'sn-plugin-lib';
+import { PluginCommAPI, PluginFileAPI, PluginManager } from 'sn-plugin-lib';
 import type { Highlight } from './koreader';
 
 const log = (...a: any[]) => console.log('KOLink link:', ...a);
@@ -107,58 +106,96 @@ export async function linkUrl(book: string, h: Highlight): Promise<string | null
   }
 }
 
+/** Page context: current file/page, its elements, and the page size in pixels. */
+async function getPageContext(): Promise<{ path: string; page: number; els: any[]; sw: number; sh: number }> {
+  const pathRes: any = await PluginCommAPI.getCurrentFilePath();
+  const pageRes: any = await PluginCommAPI.getCurrentPageNum();
+  const path = typeof pathRes?.result === 'string' ? pathRes.result : '';
+  const page = typeof pageRes?.result === 'number' ? pageRes.result : 0;
+  const [res, sizeRes]: any[] = await Promise.all([
+    PluginFileAPI.getElements(page, path),
+    PluginFileAPI.getPageSize(path, page),
+  ]);
+  const els: any[] = Array.isArray(res?.result) ? res.result : [];
+  // React Native's Dimensions inside the plugin reports the panel window, not the canvas
+  // (observed ~669x1009 on the Nomad while the canvas is 1440x1920), so ask the file API.
+  const size = sizeRes?.result ?? {};
+  const sw = typeof size.width === 'number' && size.width > 0 ? size.width : 1440;
+  const sh = typeof size.height === 'number' && size.height > 0 ? size.height : 1920;
+  log('page', page, 'size', sw, 'x', sh, 'elements', els.length);
+  return { path, page, els, sw, sh };
+}
+
+/**
+ * Bottom edge of the lowest element of any kind on the page: handwriting (strokes), text boxes,
+ * pictures, titles and links. So a new link never lands on top of what is already there.
+ */
+async function lowestBottom(els: any[], sh: number): Promise<number> {
+  let bottom = 0;
+  for (const e of els) {
+    if (e.type === 600 && e.link) {
+      bottom = Math.max(bottom, (e.link.Y ?? 0) + (e.link.height ?? 0));
+    } else if (e.type === 200 && e.rect) {
+      bottom = Math.max(bottom, e.rect.bottom ?? 0);
+    } else if ((e.type === 500 || e.type === 501 || e.type === 502) && e.textRect) {
+      bottom = Math.max(bottom, e.textRect.bottom ?? 0);
+    } else if (e.type === 0 && e.stroke?.points) {
+      // Handwriting: measure the stored points. They are in screen pixel space — the same
+      // space as link Y values (verified on the Nomad: a stroke saved at y 334-364 renders
+      // there). The element's own maxX/maxY fields are deprecated EMR-scale values that
+      // report the digitizer axis maximum (15819 x 11864), so they must not be used.
+      const pts = e.stroke.points;
+      let b = 0;
+      try {
+        const n = await pts.size();
+        for (let i = 0; i < n; i++) {
+          const p = await pts.get(i);
+          if (!p) continue;
+          b = Math.max(b, p.y);
+        }
+      } catch {
+        // unreadable points: fall through to maxY below
+      }
+      if (b > 0) {
+        bottom = Math.max(bottom, Math.min(b, sh));
+      } else if (typeof e.maxY === 'number' && e.maxY > 0 && e.maxY <= sh) {
+        bottom = Math.max(bottom, e.maxY);
+      }
+    } else if (typeof e.maxY === 'number' && e.maxY > 0 && e.maxY <= sh) {
+      bottom = Math.max(bottom, e.maxY);
+    }
+  }
+  return bottom;
+}
+
 /** Writes the highlight's words on the open page as a tappable link back to KOReader. */
 export async function writeLink(book: string, h: Highlight): Promise<void> {
   const url = await linkUrl(book, h);
   if (!url) {
     throw new Error('KOReader or the link server is not available.');
   }
-  // Place the new link below the last existing link on the page (so repeated inserts stack
-  // downwards instead of piling up on one spot). Lasso the whole page to read the elements;
-  // the post-insert lasso replaces that selection. Sizes differ between models
-  // (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped to the screen.
-  const sw = Math.max(Dimensions.get('window').width, Dimensions.get('screen').width);
-  const sh = Math.max(Dimensions.get('window').height, Dimensions.get('screen').height);
-  let rect = {
-    left: 80,
-    top: 200,
-    right: Math.round(Math.min(1200, sw - 80)),
-    bottom: Math.round(Math.min(260, sh - 80)),
-  };
-  try {
-    const sel: any = await PluginCommAPI.lassoElements({
-      left: 0,
-      top: 0,
-      right: Math.round(sw),
-      bottom: Math.round(sh),
-    });
-    if (sel?.success) {
-      const els: any = await PluginCommAPI.getLassoElements();
-      const list = Array.isArray(els?.result) ? els.result : [];
-      const links = list.filter((e: any) => e.type === 600 && e.link);
-      if (links.length) {
-        const bottom = Math.max(...links.map((e: any) => (e.link.Y ?? 0) + (e.link.height ?? 0)));
-        const top = Math.min(bottom + 16, sh - 120);
-        rect = {
-          left: 80,
-          top,
-          right: Math.round(Math.min(1200, sw - 80)),
-          bottom: Math.round(Math.min(top + 90, sh - 40)),
-        };
-      }
-    }
-  } catch {
-    // no lasso support: use the default spot
-  }
+  // Sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped
+  // to the page. The new link goes below the lowest element of any kind on the page (not just
+  // below other links), and if there is no room left it refuses instead of overlapping.
+  const { page, els, sw, sh } = await getPageContext();
   const label = h.text; // full highlight text: no truncation, no quotes, no citation
+  const left = 80;
+  const right = Math.round(Math.min(1200, sw - 80));
+  const maxChars = Math.max(10, Math.floor((right - left) / (FONT_SIZE * CHAR_W_RATIO)));
+  const lines = wrapText(label, maxChars);
+  const lineH = Math.round(FONT_SIZE * LINE_H_RATIO);
+  const gap = 16;
+  const margin = 40;
+  const top = els.length ? (await lowestBottom(els, sh)) + gap : 200;
+  if (top + lines.length * lineH > sh - margin) {
+    throw new Error(
+      'This page is full: there is no room left below your notes for another link. Add a new page, or remove something first.',
+    );
+  }
+  const rect = { left, top, right, bottom: Math.round(Math.min(top + 90, sh - 40)) };
   // Insert as real TYPE_LINK elements (not inline text): elements can be selected and moved,
   // like stickers, instead of being fixed in place. The note engine won't wrap link text, so
   // long quotes become one element per wrapped line, stacked vertically.
-  const maxChars = Math.max(10, Math.floor((rect.right - rect.left) / (FONT_SIZE * CHAR_W_RATIO)));
-  const lines = wrapText(label, maxChars);
-  const lineH = Math.round(FONT_SIZE * LINE_H_RATIO);
-  const pageRes: any = await PluginCommAPI.getCurrentPageNum();
-  const page = typeof pageRes?.result === 'number' ? pageRes.result : 0;
   // One createElement per line: the host only accepts uuids it has in its cache
   // (a random uuid gets "Invalid API parameters"), and sharing one collapses all
   // lines into a single element.
