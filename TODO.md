@@ -58,11 +58,18 @@ Items are ordered by severity in each section. `file:line` refers to the code as
 - [x] **Tapping a link to the book that's already open.** Verified on device: KOReader re-runs the
   goto handling for the already-open book; 6/6 taps (3 Meditations + 3 Aeneid) jumped with the book
   already open ("jumped to requested position" in logcat).
-- [ ] **Move to the reader, not just the document.** The patch now uses
-  `ui:handleEvent(Event:new("GotoXPointer", xp, xp))` instead of `document:gotoXPointer`, but it does
-  not yet push the current location onto `ui.link`'s stack, so Back may not return to where the user
-  was. Consider deferring with `UIManager:nextTick` so nothing that runs later in startup overrides
-  the jump.
+- [x] **Move to the reader, not just the document.** The patch uses
+  `ui:handleEvent(Event:new("GotoXPointer", xp, xp))` and, before it, puts the current location on
+  `ui.link`'s stack, so Back returns to where the user was. Verified on device (2026-12-23): link
+  from page 30 of Meditations to a highlight on page 10, BACK key, page 30 again. No `nextTick`
+  deferral was needed: every jump in these runs landed.
+- [x] **A link tap must not move the reading position.** KOReader saved the highlight as the book's
+  last position, so the next open started there. The patch now keeps the pre-jump position through
+  every save while the tap is still a peek (until Back, or reading on past both pages). Verified on
+  device (2026-12-23) with Meditations, reading position page 30, highlight page 10: close the book
+  → sidecar still page 30 / 16.7%, reopens on 30; HOME → same; read on to 31, close → 31 saved; a
+  link to the page already open starts no peek. Off-device: `luajit koreader-patches/test-peek.lua`.
+  EPUBs only; a PDF's last page still moves with the link.
 
 ## Performance
 

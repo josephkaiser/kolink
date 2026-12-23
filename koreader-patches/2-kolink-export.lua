@@ -21,6 +21,10 @@ and reads a request file the plugin writes when you tap a link in a note:
 When a book opens and that file names the same book (and is less than 60 seconds old), KOReader
 jumps there and deletes the file whether or not the jump worked.
 
+The jump is a peek: the place the reader was at goes onto KOReader's location history first (so
+Back returns there), and it stays the book's saved reading position until they go back or read on
+(EPUBs; see "reading position (peek)" below).
+
 Exports run on start-up (including every book that already has highlights, read straight from
 the sidecars), whenever the reading history changes, and whenever a book saves its settings
 (closing a book, adding a highlight, ...). Everything here is wrapped in pcall: if any
@@ -261,6 +265,92 @@ local function exportAllSidecars()
     if count > 0 then logger.info("kolink: exported highlights for", count, "books") end
 end
 
+-- ---------------------------------------------------------------- reading position (peek)
+
+-- A tapped link is a peek at a highlight, not reading. KOReader would save the highlight as the
+-- book's last position (on close, when the app goes to the background, and on its autosave timer),
+-- so the place the reader was at would be gone the next time the book opens. While a peek is on,
+-- every save writes the place they were at instead.
+--
+-- The peek ends, and KOReader saves the current page as usual again, when the reader
+--   * goes Back to where they were (KOReader's "previous location"),
+--   * is on the page they came from at a save, however they got there, or
+--   * has read on past both that page and the highlight's page: that is reading, not peeking.
+-- It also ends when the book closes: the next open starts from the saved (kept) position.
+-- EPUBs only (ui.rolling); a PDF's last page is saved as KOReader always did.
+local peek -- { ui = <ReaderUI>, from = <xpointer before the jump>, to = <xpointer jumped to>,
+           --   percent = <progress before the jump>, closed = <true once the document has closed> }
+
+local function pageOf(ui, xp)
+    local ok, page = pcall(function() return ui.document:getPageFromXPointer(xp) end)
+    if ok and type(page) == "number" then return page end
+    return nil
+end
+
+local function endPeek(why)
+    if not peek then return end
+    peek = nil
+    logger.info("kolink: peek over (" .. why .. "), saving the current page again")
+end
+
+-- Works out, while the document is still open, whether the peek has ended. Page numbers are worked
+-- out afresh each time: a font or margin change mid-peek renumbers the book.
+local function checkPeek(ui)
+    if not peek or peek.ui ~= ui or peek.closed then return end
+    local cur, from = pageOf(ui, ui.rolling.xpointer), pageOf(ui, peek.from)
+    if not cur or not from then
+        endPeek("can't tell where the reader is") -- when unsure, behave like plain KOReader
+    elseif cur == from then
+        endPeek("back on the page the reader came from")
+    elseif cur > math.max(from, pageOf(ui, peek.to) or from) then
+        endPeek("the reader has read on")
+    end
+end
+
+-- Where the reader is and how far through the book, taken before the jump (the progress shown in
+-- the file browser is saved next to the position, and the jump changes it too).
+local function readingPosition(ui)
+    local from = ui.rolling and ui.rolling.xpointer
+    if not from then return nil end
+    local percent = ui.view and ui.view.footer and ui.view.footer.percent_finished
+    if type(percent) ~= "number" then percent = ui.doc_settings:readSetting("percent_finished") end
+    return { from = from, percent = percent }
+end
+
+-- `before` is what readingPosition() gave before the jump to `to`.
+local function startPeek(ui, before, to)
+    peek = { ui = ui, from = before.from, to = to, percent = before.percent }
+    logger.info("kolink: peek started, keeping the reading position at", before.from)
+end
+
+-- Runs right after KOReader has put the current page into the book's settings (SaveSettings).
+local function keepReadingPosition(ui)
+    if not peek or peek.ui ~= ui then return end
+    if ui.document then checkPeek(ui) end -- no document: the book has closed, the last check stands
+    if not peek then return end
+    ui.doc_settings:saveSetting("last_xpointer", peek.from)
+    if type(peek.percent) == "number" then
+        ui.doc_settings:saveSetting("percent_finished", peek.percent)
+    end
+    logger.info("kolink: kept the reading position at", peek.from)
+end
+
+-- The book is closing (the document is still open here; the save that follows may come after it
+-- has gone, so this is the last moment the pages can be compared).
+local function peekOnClose(ui)
+    if not peek or peek.ui ~= ui then return end
+    checkPeek(ui)
+    if peek then peek.closed = true end
+end
+
+-- KOReader went back (or forward) through its location history.
+local function peekOnRestore(ui, location)
+    if not peek or peek.ui ~= ui then return end
+    if type(location) == "table" and location.xpointer == peek.from then
+        endPeek("the reader went back")
+    end
+end
+
 -- ---------------------------------------------------------------- jump requests
 
 local function handleGotoRequest(ui)
@@ -284,10 +374,24 @@ local function handleGotoRequest(ui)
         logger.warn("kolink: ui/event unavailable, cannot jump")
         return
     end
+    -- Put where the reader is on KOReader's location history first, so Back returns there. This
+    -- runs straight after the book opened, so "where the reader is" is the saved reading position.
+    local function rememberLocation()
+        local ok, err = pcall(function() ui.link:addCurrentLocationToStack() end)
+        if not ok then logger.warn("kolink: could not add the current location to the history:", err) end
+    end
     local jumped = false
     if req.xp then
+        local before = readingPosition(ui)
+        -- A highlight on the page the reader is already on is no jump: nothing to go back to and
+        -- nothing to keep (they'll most likely read on from here).
+        local from_page, to_page = before and pageOf(ui, before.from), pageOf(ui, req.xp)
+        local elsewhere = before ~= nil and not (from_page and from_page == to_page)
+        if elsewhere then rememberLocation() end
         jumped = pcall(function() ui:handleEvent(Event:new("GotoXPointer", req.xp, req.xp)) end)
+        if jumped and elsewhere then startPeek(ui, before, req.xp) end
     elseif req.page then
+        rememberLocation()
         jumped = pcall(function() ui:handleEvent(Event:new("GotoPage", req.page)) end)
     end
     if jumped then
@@ -309,13 +413,32 @@ local function hook(mod, fname, fn)
     m[fname] = function(self, ...)
         local r1, r2, r3 = original(self, ...)
         local ok, err = pcall(fn, self, ...)
-        if not ok then logger.warn("kolink: export failed:", err) end
+        if not ok then logger.warn("kolink: " .. mod .. "." .. fname .. " hook failed:", err) end
         return r1, r2, r3
     end
 end
 
 hook("readhistory", "_flush", function() exportHistory() end)
 hook("docsettings", "flush", function(self, data) exportBook(self) end)
+
+-- Keep the reading position through a peek (see "reading position" above). ReaderRolling is the
+-- EPUB side of the reader: its onSaveSettings writes last_xpointer, which is what gets replaced.
+hook("apps/reader/modules/readerrolling", "onSaveSettings", function(self) keepReadingPosition(self.ui) end)
+hook("apps/reader/modules/readerrolling", "onRestoreBookLocation", function(self, location) peekOnRestore(self.ui, location) end)
+-- This one must run before KOReader's own handler, while the document is still open.
+do
+    local ok_m, Rolling = pcall(require, "apps/reader/modules/readerrolling")
+    if ok_m and Rolling and type(Rolling.onCloseDocument) == "function" then
+        local orig_close = Rolling.onCloseDocument
+        Rolling.onCloseDocument = function(self, ...)
+            local ok, err = pcall(peekOnClose, self.ui)
+            if not ok then logger.warn("kolink: peek check on close failed:", err) end
+            return orig_close(self, ...)
+        end
+    else
+        logger.warn("kolink: cannot hook readerrolling.onCloseDocument")
+    end
+end
 
 -- Export straight away, and act on any pending jump request once the book is up. Note: init()
 -- consumes postReaderReadyCallback itself and nils it afterwards, so we handle the request here,
@@ -324,6 +447,8 @@ local ok_rr, ReaderUI = pcall(require, "apps/reader/readerui")
 if ok_rr and ReaderUI then
     local orig_init = ReaderUI.init
     ReaderUI.init = function(self, ...)
+        -- A new book view: the one before it has closed and saved by now, so its peek is done with.
+        peek = nil
         local r1, r2, r3 = orig_init(self, ...)
         local ok, err = pcall(function()
             exportHistory()
