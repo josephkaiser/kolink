@@ -7,6 +7,7 @@
     "build": "./buildPlugin.sh && ./scripts/add-native.sh",
     "typecheck": "tsc --noEmit",
     "test:lua": "node scripts/test-lua-parser.mjs",
+    "test:naming": "cd .. && /opt/homebrew/opt/luajit/bin/luajit koreader-patches/test-naming.lua",
     "push": "adb push build/outputs/KOLink.snplg /sdcard/MyStyle/"
   },
   "dependencies": {
