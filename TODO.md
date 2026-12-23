@@ -22,9 +22,10 @@ Items are ordered by severity in each section. `file:line` refers to the code as
 - [x] **Export names collide.** Fixed: export files are `<safe>-<hash>.lua` (djb2 hash of the full
   path) and TS looks them up via `index.txt`. Unit test `koreader-patches/test-naming.lua` covers
   same-name books in different folders, long shared prefixes and non-ASCII titles. (18 checks pass)
-- [ ] **Deleting the last highlight leaves a stale export.** Cleanup now also removes the file from
-  disk when the exports table is empty (`bf5d863`). Needs a manual test on the tablet: add a
-  highlight to a book that has none, then delete it, and check the export file disappears.
+- [x] **Deleting the last highlight leaves a stale export.** Fixed (`bf5d863`): cleanup also removes
+  the file from disk when the exports table is empty. Verified on device 2026-12-22: owner added a
+  highlight to a book with none, deleted it, and the export file disappeared; every remaining export
+  matches a book that still has highlights (compared sidecars against `index.txt`).
 - [x] **The picker shows "No reading history found" while it loads.** The loading state is
   `{ name: 'books', books: [] }` (`Picker.tsx:18`, `:27`), which renders the empty-history message
   (`Picker.tsx:56`). You see it on first open and again after every book tap. On e-ink that means an
