@@ -169,8 +169,10 @@ Items are ordered by severity in each section. `file:line` refers to the code as
   `goto.lua` now), that history is read from `koreader/history.lua`, and that sidecars are "parsed in
   TS" (the plugin parses the patch's exports). It also doesn't say the KOReader patch is required or
   how to install it. Add a short install section: push the patch, restart KOReader, push the `.snplg`.
-- [ ] Only `docsettings/` sidecars are scanned. KOReader users can store sidecars next to the book or
+- [x] Only `docsettings/` sidecars are scanned. KOReader users can store sidecars next to the book or
   under hash names (`docsettings_dir` / "hash" location). Before release, support those or document
-  the limitation.
+  the limitation. (Dec 2026: the start-up scan walks docsettings/ and hashdocsettings/ whole, and looks
+  next to each book in the reading history; tested on the Mac with luajit and fake libraries in each layout.
+  A book next to its sidecar that's no longer in the history shows up once it's opened again.)
 - [ ] Hardcoded `/storage/emulated/0` paths are repeated in three places (Lua, TS, Java). Keep them,
   but add a comment in each place pointing to the other two (TS already does this for Lua).

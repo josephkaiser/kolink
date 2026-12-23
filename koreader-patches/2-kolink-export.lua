@@ -40,7 +40,8 @@ local OUT_DIR = "/storage/emulated/0/Document/KOLink" -- same constant as EXPORT
 local HISTORY_OUT = OUT_DIR .. "/history.txt"
 local INDEX_OUT = OUT_DIR .. "/index.txt"
 local GOTO_FILE = OUT_DIR .. "/goto.lua"
-local DOCSETTINGS_DIR = "/storage/emulated/0/koreader/docsettings"
+local ok_ds, DocSettings = pcall(require, "docsettings")
+if not ok_ds then DocSettings = nil end
 local GOTO_MAX_AGE = 60 -- seconds; ignore jump requests older than this
 
 local function ensureDir()
@@ -199,8 +200,24 @@ end
 -- Export every book that already has highlights, straight from the sidecars. Without this,
 -- a book highlighted days ago and not reopened since would never get an export file, and
 -- KOLink would show no highlights for it. Runs once at load, not on every book open.
+--
+-- KOReader keeps a book's sidecar (book.sdr/metadata.<ext>.lua) in one of three places, set in
+-- its Book metadata location menu: next to the book ("doc", the default), under koreader/docsettings
+-- ("dir") or under koreader/hashdocsettings ("hash"). The last two are folders of their own, so
+-- they're walked whole. Sidecars next to books are spread over the library, so for those the books
+-- in the reading history are looked up one by one.
 local function exportAllSidecars()
-    local count = 0
+    local count, done = 0, {}
+    local function export(file, doc_path)
+        if done[file] then return end
+        done[file] = true
+        local stored = select(2, pcall(dofile, file))
+        if type(stored) ~= "table" or not stored.annotations or #stored.annotations == 0 then return end
+        if doc_path and not stored.doc_path then stored.doc_path = doc_path end -- older sidecars lack it
+        local ok_e, err_e = pcall(exportBook, { data = stored })
+        if not ok_e then logger.warn("kolink: sidecar export failed:", err_e) end
+        count = count + 1
+    end
     local function walk(dir)
         local ok, iter, obj = pcall(lfs.dir, dir)
         if not ok or not iter then return end
@@ -210,19 +227,34 @@ local function exportAllSidecars()
                 local mode = lfs.attributes(full, "mode")
                 if mode == "directory" then
                     walk(full)
-                elseif mode == "file" and name:match("^metadata%.%w+%.lua$") then
-                    local stored = select(2, pcall(dofile, full))
-                    if type(stored) == "table" and stored.annotations and #stored.annotations > 0 then
-                        local ok_e, err_e = pcall(exportBook, { data = stored })
-                        if not ok_e then logger.warn("kolink: sidecar export failed:", err_e) end
-                        count = count + 1
-                    end
+                elseif mode == "file" and name:match("^metadata%.[^/]+%.lua$") then
+                    export(full)
                 end
             end
         end
     end
-    local ok_d = pcall(walk, DOCSETTINGS_DIR)
-    if not ok_d then logger.warn("kolink: cannot scan " .. DOCSETTINGS_DIR) end
+    local function storage(location, fallback)
+        local ok, dir = pcall(function() return DocSettings.getSidecarStorage(location) end)
+        return ok and dir or fallback
+    end
+    for _, dir in ipairs({ storage("dir", "/storage/emulated/0/koreader/docsettings"),
+                           storage("hash", "/storage/emulated/0/koreader/hashdocsettings") }) do
+        if lfs.attributes(dir, "mode") == "directory" then
+            local ok_d = pcall(walk, dir)
+            if not ok_d then logger.warn("kolink: cannot scan " .. dir) end
+        end
+    end
+    -- next to the book: each book in the reading history
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if DocSettings and ok_hist and ReadHistory and ReadHistory.hist then
+        for _, item in ipairs(ReadHistory.hist) do
+            local path = item.file
+            local ok_p, file = pcall(function()
+                return DocSettings:getSidecarDir(path, "doc") .. "/" .. DocSettings.getSidecarFilename(path)
+            end)
+            if path and ok_p and file and lfs.attributes(file, "mode") == "file" then export(file, path) end
+        end
+    end
     if count > 0 then logger.info("kolink: exported highlights for", count, "books") end
 end
 

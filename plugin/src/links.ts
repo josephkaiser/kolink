@@ -1,5 +1,7 @@
-// The link written on a note page: Supernote hands only http(s) URLs to Android, through the browser,
-// so the link points at KOLink's own little server on the tablet (see native/KOLinkModule.java). A tap
+// The quote written on a note page (Option B): the highlight text as a centred TYPE_TEXT box
+// (no underline, wraps inside its rect) plus the source line ("— Title") as a tappable
+// TYPE_LINK below it. Supernote hands only http(s) URLs to Android, through the browser, so the
+// link points at KOLink's own little server on the tablet (see native/KOLinkModule.java). A tap
 // reaches that server, which leaves a jump request for KOReader and opens the book at the passage.
 import { NativeModules } from 'react-native';
 import { PluginCommAPI, PluginFileAPI, PluginManager } from 'sn-plugin-lib';
@@ -10,14 +12,15 @@ const log = (...a: any[]) => console.log('KOLink link:', ...a);
 const mod: any = NativeModules.KOLink;
 let koreader: boolean | null = null;
 
-// The note engine renders link text on a single line (no wrap support anywhere in
-// sn-plugin-lib or the trail keys), so long quotes are wrapped here into one
-// TYPE_LINK element per line, stacked vertically.
 const FONT_SIZE = 28;
 // Measured on the Nomad: ~13.3px average glyph advance at fontSize 28 (~0.475 x fontSize).
-// Deliberately overestimated so wrapped lines never overflow their element's underline.
+// Deliberately overestimated so the estimated block is never too narrow.
 const CHAR_W_RATIO = 0.5;
-const LINE_H_RATIO = 1.5;
+// Line pitch measured from a wrapped TYPE_TEXT box on the Nomad (~34px at fontSize 28).
+const TEXT_LINE_H = Math.round(FONT_SIZE * 1.25); // 35
+const PAD_Y = 12; // breathing room inside the text box rect
+const GAP = 24; // vertical gap between blocks
+const SIDE_MARGIN = 80; // left/right margin of the epigraph block
 
 /** Greedy word wrap by estimated character count; hard-splits words longer than a line. */
 function wrapText(text: string, maxChars: number): string[] {
@@ -66,8 +69,8 @@ export async function hasKOReader(): Promise<boolean> {
 export async function ensureFilePermissions(): Promise<void> {
   const wants: [string, string][] = [
     ['plugin.permission.FILE:READ', "KOLink reads KOReader's reading history and highlights."],
-    // insertPageElements (writing the link element onto the note page) needs FILE:WRITE
-    ['plugin.permission.FILE:WRITE', 'KOLink writes the link onto your note page.'],
+    // insertPageElements (writing the elements onto the note page) needs FILE:WRITE
+    ['plugin.permission.FILE:WRITE', 'KOLink writes the quote onto your note page.'],
   ];
   for (const [p, desc] of wants) {
     try {
@@ -128,7 +131,7 @@ async function getPageContext(): Promise<{ path: string; page: number; els: any[
 
 /**
  * Bottom edge of the lowest element of any kind on the page: handwriting (strokes), text boxes,
- * pictures, titles and links. So a new link never lands on top of what is already there.
+ * pictures, titles and links. So a new block never lands on top of what is already there.
  */
 async function lowestBottom(els: any[], sh: number): Promise<number> {
   let bottom = 0;
@@ -168,59 +171,28 @@ async function lowestBottom(els: any[], sh: number): Promise<number> {
   return bottom;
 }
 
-/** Writes the highlight's words on the open page as a tappable link back to KOReader. */
-export async function writeLink(book: string, h: Highlight): Promise<void> {
-  const url = await linkUrl(book, h);
-  if (!url) {
-    throw new Error('KOReader or the link server is not available.');
+/** Insert one centred TYPE_LINK line (used for the source line under the quote). */
+async function insertLinkLine(url: string, page: number, line: string, y: number, sw: number): Promise<void> {
+  const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
+  if (!created?.success || !created.result?.uuid) {
+    throw new Error(created?.error?.message || 'createElement failed.');
   }
-  // Sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped
-  // to the page. The new link goes below the lowest element of any kind on the page (not just
-  // below other links), and if there is no room left it refuses instead of overlapping.
-  const { page, els, sw, sh } = await getPageContext();
-  const label = h.text; // full highlight text: no truncation, no quotes, no citation
-  const left = 80;
-  const right = Math.round(Math.min(1200, sw - 80));
-  const maxChars = Math.max(10, Math.floor((right - left) / (FONT_SIZE * CHAR_W_RATIO)));
-  const lines = wrapText(label, maxChars);
-  const lineH = Math.round(FONT_SIZE * LINE_H_RATIO);
-  const gap = 16;
-  const margin = 40;
-  const top = els.length ? (await lowestBottom(els, sh)) + gap : 200;
-  if (top + lines.length * lineH > sh - margin) {
-    throw new Error(
-      'This page is full: there is no room left below your notes for another link. Add a new page, or remove something first.',
-    );
-  }
-  const rect = { left, top, right, bottom: Math.round(Math.min(top + 90, sh - 40)) };
-  // Insert as real TYPE_LINK elements (not inline text): elements can be selected and moved,
-  // like stickers, instead of being fixed in place. The note engine won't wrap link text, so
-  // long quotes become one element per wrapped line, stacked vertically.
-  // One createElement per line: the host only accepts uuids it has in its cache
-  // (a random uuid gets "Invalid API parameters"), and sharing one collapses all
-  // lines into a single element.
-  const templates: any[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
-    if (!created?.success || !created.result?.uuid) {
-      throw new Error(created?.error?.message || 'createElement failed.');
-    }
-    templates.push(created.result);
-  }
-  const elements = lines.map((line, i) => ({
-    ...templates[i],
+  const estW = Math.round(line.length * FONT_SIZE * CHAR_W_RATIO);
+  const x = Math.max(0, Math.round((sw - estW) / 2)); // centre by computed width
+  const el = {
+    ...created.result,
     pageNum: page,
     layerNum: 0, // links are main-layer only
     link: {
       category: 0, // text link
-      X: rect.left,
-      Y: rect.top + i * lineH,
-      width: rect.right - rect.left,
-      height: lineH,
+      X: x,
+      Y: y,
+      width: estW,
+      height: TEXT_LINE_H,
       page,
       num: 0,
       index: 0,
-      style: 0, // 0=solid underline (no border box), 1=solid border, 2=dashed border
+      style: 0, // solid underline (the only styles the engine accepts are 0/1/2)
       linkType: 4, // URL
       destPath: url,
       destPage: 0,
@@ -229,14 +201,84 @@ export async function writeLink(book: string, h: Highlight): Promise<void> {
       showText: line,
       italic: 0,
     },
-  }));
-  const ins: any = await PluginCommAPI.insertPageElements(elements, page);
-  log('insertPageElements ->', JSON.stringify(ins));
+  };
+  const ins: any = await PluginCommAPI.insertPageElements([el], page);
+  log('insert link ->', JSON.stringify(ins));
   if (ins && ins.success === false) {
     throw new Error(ins.error?.message || 'Supernote refused the link.');
   }
-  // leave the link selected (like a freshly drawn sticker): lasso the area it was inserted into
-  const selRect = { left: rect.left, top: rect.top, right: rect.right, bottom: Math.min(rect.top + lines.length * lineH, sh - 40) };
+}
+
+/**
+ * Writes the highlight onto the open page as an epigraph: the quote as a centred TYPE_TEXT box
+ * (no underline; the engine wraps it inside the rect), the source line ("— Title") as a
+ * tappable TYPE_LINK below it. Everything goes below the lowest element of any kind on the page.
+ */
+export async function writeLink(book: string, title: string, h: Highlight): Promise<void> {
+  const url = await linkUrl(book, h);
+  if (!url) {
+    throw new Error('KOReader or the link server is not available.');
+  }
+  // Sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped
+  // to the page. If there is no room left it refuses instead of overlapping.
+  const { page, els, sw, sh } = await getPageContext();
+  const quote = h.text; // full highlight text: no truncation, no quotes, no citation
+  // Strip a trailing file extension from the title (history.txt titles include ".epub").
+  const cleanTitle = (title || book.slice(book.lastIndexOf('/') + 1)).replace(/\.[A-Za-z0-9]{2,5}$/, '');
+  const source = `— ${cleanTitle}`;
+
+  const left = SIDE_MARGIN;
+  const right = sw - SIDE_MARGIN;
+  const maxChars = Math.max(10, Math.floor((right - left) / (FONT_SIZE * CHAR_W_RATIO)));
+  // The engine wraps the text box itself; we only estimate the line count to size the rect
+  // (and add one line of slack, so a slightly different engine wrap can't clip the text).
+  const qLines = wrapText(quote, maxChars);
+  const sLines = wrapText(source, maxChars);
+  const quoteH = qLines.length * TEXT_LINE_H + PAD_Y * 2 + TEXT_LINE_H; // +1 line slack
+  const srcH = sLines.length * TEXT_LINE_H;
+  const top = els.length ? (await lowestBottom(els, sh)) + GAP : 200;
+  if (top + quoteH + GAP + srcH > sh - 40) {
+    throw new Error(
+      'This page is full: there is no room left below your notes for another quote. Add a new page, or remove something first.',
+    );
+  }
+
+  // 1. the quote: a centred TYPE_TEXT box, no underline
+  const createdT: any = await PluginCommAPI.createElement(500); // ElementType.TYPE_TEXT
+  if (!createdT?.success || !createdT.result?.uuid) {
+    throw new Error(createdT?.error?.message || 'createElement failed.');
+  }
+  const textEl = {
+    ...createdT.result,
+    pageNum: page,
+    layerNum: 0,
+    textBox: {
+      fontSize: FONT_SIZE,
+      fontPath: null,
+      textContentFull: quote,
+      textRect: { left, top, right, bottom: top + quoteH },
+      textAlign: 1, // 0=left, 1=center, 2=right
+      textBold: 0,
+      textItalics: 0,
+      textFrameWidthType: 0,
+      textFrameStyle: 0,
+      textEditable: 0,
+    },
+  };
+  const insT: any = await PluginCommAPI.insertPageElements([textEl], page);
+  log('insert textbox ->', JSON.stringify(insT));
+  if (insT && insT.success === false) {
+    throw new Error(insT.error?.message || 'Supernote refused the text box.');
+  }
+
+  // 2. the source line(s): centred TYPE_LINK, tappable
+  const srcTop = top + quoteH + GAP;
+  for (let i = 0; i < sLines.length; i++) {
+    await insertLinkLine(url, page, sLines[i], srcTop + i * TEXT_LINE_H, sw);
+  }
+
+  // leave the block selected (like a freshly drawn sticker): lasso the area it was inserted into
+  const selRect = { left, top, right, bottom: Math.min(srcTop + srcH, sh - 40) };
   try {
     await PluginCommAPI.lassoElements(selRect);
   } catch {

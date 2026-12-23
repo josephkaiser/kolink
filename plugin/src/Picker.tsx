@@ -11,7 +11,7 @@ import { BUILD_STAMP } from './buildStamp';
 
 type Screen =
   | { name: 'books'; books: HistoryEntry[] }
-  | { name: 'highlights'; book: string; items: Highlight[] }
+  | { name: 'highlights'; book: string; title: string; items: Highlight[] }
   | { name: 'error'; message: string };
 
 export default function Picker({ onClose }: { onClose: () => void }): React.JSX.Element {
@@ -36,12 +36,12 @@ export default function Picker({ onClose }: { onClose: () => void }): React.JSX.
 
   useEffect(loadBooks, [loadBooks]);
 
-  const openBook = useCallback((book: string) => {
+  const openBook = useCallback((book: string, title: string) => {
     if (busy) return;
     setBusy(true);
     highlights(book)
       .then(items => {
-        setScreen({ name: 'highlights', book, items });
+        setScreen({ name: 'highlights', book, title, items });
         setBusy(false);
       })
       .catch(e => {
@@ -51,9 +51,9 @@ export default function Picker({ onClose }: { onClose: () => void }): React.JSX.
   }, [busy]);
 
   const link = useCallback(
-    async (book: string, h: Highlight) => {
+    async (book: string, title: string, h: Highlight) => {
       try {
-        await writeLink(book, h);
+        await writeLink(book, title, h);
         onClose();
       } catch (e: any) {
         setScreen({ name: 'error', message: e?.message || String(e) });
@@ -100,7 +100,7 @@ export default function Picker({ onClose }: { onClose: () => void }): React.JSX.
       <Card title="KOLink · what did you read?" onClose={onClose}>
         <ScrollView style={styles.scroll}>
           {screen.books.map(b => (
-            <Pressable key={b.file} style={styles.rowItem} onPress={() => openBook(b.file)}>
+            <Pressable key={b.file} style={styles.rowItem} onPress={() => openBook(b.file, b.title || '')}>
               <Text style={styles.itemText} numberOfLines={1}>
                 {b.title || baseName(b.file)}
               </Text>
@@ -123,7 +123,7 @@ export default function Picker({ onClose }: { onClose: () => void }): React.JSX.
       ) : (
         <ScrollView style={styles.scroll}>
           {screen.items.map((h, i) => (
-            <Pressable key={i} style={styles.rowItem} onPress={() => link(screen.book, h)}>
+            <Pressable key={i} style={styles.rowItem} onPress={() => link(screen.book, screen.title, h)}>
               <Text style={styles.itemText} numberOfLines={2}>
                 “{truncate(h.text, 80)}”
               </Text>
