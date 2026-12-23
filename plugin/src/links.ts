@@ -1,6 +1,6 @@
-// The quote written on a note page (Option B): the highlight text as a centred TYPE_TEXT box
-// (no underline, wraps inside its rect) plus the source line ("— Title") as a tappable
-// TYPE_LINK below it. Supernote hands only http(s) URLs to Android, through the browser, so the
+// The quote written on a note page (Option B): the highlight text as a left-aligned TYPE_TEXT box
+// (no underline, wraps inside its rect) plus the source line ("— Title") as a tappable,
+// right-aligned TYPE_LINK on the line under it. Supernote hands only http(s) URLs to Android, through the browser, so the
 // link points at KOLink's own little server on the tablet (see native/KOLinkModule.java). A tap
 // reaches that server, which leaves a jump request for KOReader and opens the book at the passage.
 import { NativeModules } from 'react-native';
@@ -12,15 +12,29 @@ const log = (...a: any[]) => console.log('KOLink link:', ...a);
 const mod: any = NativeModules.KOLink;
 let koreader: boolean | null = null;
 
-const FONT_SIZE = 28;
+const FONT_SIZE = 28; // the quote
+// A link's text renders ~10% larger and heavier than a text box's at the same size (measured on the
+// Nomad: capitals 22px against 20px at 28), so the source is set a step smaller to look the same.
+const SRC_FONT = 25;
+const SRC_LINE_H = Math.round(SRC_FONT * 1.25);
 // Measured on the Nomad: ~13.3px average glyph advance at fontSize 28 (~0.475 x fontSize).
 // Deliberately overestimated so the estimated block is never too narrow.
 const CHAR_W_RATIO = 0.5;
 // Line pitch measured from a wrapped TYPE_TEXT box on the Nomad (~34px at fontSize 28).
 const TEXT_LINE_H = Math.round(FONT_SIZE * 1.25); // 35
+// How the engine actually wraps the quote: measured on the Nomad at fontSize 28, ~12.9px a character.
+// The line count is worked out at a little either side of that; when they disagree the box gets a
+// spare line, so the engine's own wrap can't clip the last words.
+const WRAP_W_LOW = 0.45, WRAP_W_HIGH = 0.48;
 const PAD_Y = 12; // breathing room inside the text box rect
 const GAP = 24; // vertical gap between blocks
-const SIDE_MARGIN = 80; // left/right margin of the epigraph block
+const SRC_GAP = 8; // the source sits on the next line under the quote
+// The toolbar runs down the left edge (~105px on the Nomad): the block starts clear of it.
+const LEFT_MARGIN = 150;
+const RIGHT_MARGIN = 90;
+// A link draws its chain icon over the right end of its own box (~40px, measured on the Nomad):
+// the box is widened by this much so the icon sits past the text, not over it.
+const LINK_ICON_W = 56;
 
 /** Greedy word wrap by estimated character count; hard-splits words longer than a line. */
 function wrapText(text: string, maxChars: number): string[] {
@@ -171,14 +185,45 @@ async function lowestBottom(els: any[], sh: number): Promise<number> {
   return bottom;
 }
 
-/** Insert one centred TYPE_LINK line (used for the source line under the quote). */
-async function insertLinkLine(url: string, page: number, line: string, y: number, sw: number): Promise<void> {
+/** Insert one right-aligned TYPE_LINK line (the source line under the quote), ending at `right`. */
+/**
+ * The highlight as it's quoted on the page: in curly quotes, with an ellipsis where it cuts into a
+ * sentence. Starting in lower case means it began mid-sentence (…whensoever); ending on a comma,
+ * semicolon, colon or no stop at all means the sentence goes on (myself… / slow…). A highlight that
+ * starts with a capital and ends on . ! or ? is a whole sentence and is left as it is.
+ */
+export function quoteText(raw: string): string {
+  let t = raw.trim().replace(/^["\u201C\u201D'\u2018\u2019]+|["\u201C\u201D'\u2018\u2019]+$/g, '').trim();
+  const startsMid = /^\p{Ll}/u.test(t);
+  const endsMid = !/[.!?\u2026)\]]$/.test(t);
+  if (endsMid) t = t.replace(/[\s,;:\u2014\u2013-]+$/, '') + '\u2026';
+  if (startsMid) t = '\u2026' + t;
+  return `\u201C${t}\u201D`;
+}
+
+/**
+ * The source line under the quote, in one style: "— Author, Title". Book files are usually named
+ * "Author - Title - Subtitle (Year).epub": the extension, the year in brackets and the subtitle are
+ * dropped, and the hyphen between author and title becomes a comma. A name without " - " is a title.
+ */
+export function sourceText(name: string): string {
+  const base = name.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/\s*[([]\d{4}[)\]]\s*$/, '').trim();
+  const parts = base.split(/\s+[-\u2013\u2014]\s+/);
+  const text = parts.length > 1 ? `${parts[0]}, ${parts[1]}` : base;
+  return `\u2014 ${text}`;
+}
+
+function linkWidth(line: string): number {
+  return Math.round(line.length * SRC_FONT * CHAR_W_RATIO) + LINK_ICON_W;
+}
+
+async function insertLinkLine(url: string, page: number, line: string, y: number, right: number): Promise<void> {
   const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
   if (!created?.success || !created.result?.uuid) {
     throw new Error(created?.error?.message || 'createElement failed.');
   }
-  const estW = Math.round(line.length * FONT_SIZE * CHAR_W_RATIO);
-  const x = Math.max(0, Math.round((sw - estW) / 2)); // centre by computed width
+  const estW = linkWidth(line);
+  const x = Math.max(LEFT_MARGIN, Math.round(right - estW)); // right-aligned by computed width
   const el = {
     ...created.result,
     pageNum: page,
@@ -188,7 +233,7 @@ async function insertLinkLine(url: string, page: number, line: string, y: number
       X: x,
       Y: y,
       width: estW,
-      height: TEXT_LINE_H,
+      height: SRC_LINE_H,
       page,
       num: 0,
       index: 0,
@@ -196,7 +241,7 @@ async function insertLinkLine(url: string, page: number, line: string, y: number
       linkType: 4, // URL
       destPath: url,
       destPage: 0,
-      fontSize: FONT_SIZE, // without this the link renders with no visible text
+      fontSize: SRC_FONT, // without this the link renders with no visible text
       fullText: line,
       showText: line,
       italic: 0,
@@ -210,9 +255,9 @@ async function insertLinkLine(url: string, page: number, line: string, y: number
 }
 
 /**
- * Writes the highlight onto the open page as an epigraph: the quote as a centred TYPE_TEXT box
+ * Writes the highlight onto the open page as an epigraph: the quote as a left-aligned TYPE_TEXT box
  * (no underline; the engine wraps it inside the rect), the source line ("— Title") as a
- * tappable TYPE_LINK below it. Everything goes below the lowest element of any kind on the page.
+ * tappable, right-aligned TYPE_LINK on the line under it. Everything goes below the lowest element of any kind on the page.
  */
 export async function writeLink(book: string, title: string, h: Highlight): Promise<void> {
   const url = await linkUrl(book, h);
@@ -222,28 +267,40 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
   // Sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped
   // to the page. If there is no room left it refuses instead of overlapping.
   const { page, els, sw, sh } = await getPageContext();
-  const quote = h.text; // full highlight text: no truncation, no quotes, no citation
-  // Strip a trailing file extension from the title (history.txt titles include ".epub").
-  const cleanTitle = (title || book.slice(book.lastIndexOf('/') + 1)).replace(/\.[A-Za-z0-9]{2,5}$/, '');
-  const source = `— ${cleanTitle}`;
+  const quote = quoteText(h.text);
+  const source = sourceText(title || book.slice(book.lastIndexOf('/') + 1));
 
-  const left = SIDE_MARGIN;
-  const right = sw - SIDE_MARGIN;
-  const maxChars = Math.max(10, Math.floor((right - left) / (FONT_SIZE * CHAR_W_RATIO)));
-  // The engine wraps the text box itself; we only estimate the line count to size the rect
-  // (and add one line of slack, so a slightly different engine wrap can't clip the text).
-  const qLines = wrapText(quote, maxChars);
-  const sLines = wrapText(source, maxChars);
-  const quoteH = qLines.length * TEXT_LINE_H + PAD_Y * 2 + TEXT_LINE_H; // +1 line slack
-  const srcH = sLines.length * TEXT_LINE_H;
+  // One block, like an epigraph: the quote left-aligned, the source on the line under it, ending
+  // where the quote's longest line ends. The block is only as wide as that (up to the page width).
+  const left = LEFT_MARGIN;
+  const maxW = sw - RIGHT_MARGIN - left;
+  const longest = (text: string, w: number, ratio: number) =>
+    Math.max(...wrapText(text, Math.max(10, Math.floor(w / (FONT_SIZE * ratio)))).map(l => l.length)) * FONT_SIZE * ratio;
+  const sLines = wrapText(source, Math.max(10, Math.floor((maxW - LINK_ICON_W) / (SRC_FONT * CHAR_W_RATIO))));
+  const srcW = Math.max(...sLines.map(linkWidth));
+  // where the quote's text ends, estimated a little generously (measured ~0.43 x size a character)
+  const textW = Math.min(maxW, Math.round(longest(quote, maxW, WRAP_W_LOW)));
+  const blockW = Math.max(textW, Math.min(maxW, srcW));
+  const right = left + blockW;
+  // the box gets some room past the text, so the engine's own wrap keeps the lines we expect
+  const boxRight = Math.min(left + maxW, right + Math.round(blockW * 0.06) + 12);
+  const boxW = boxRight - left;
+  // The engine wraps the text box itself; we estimate its line count to size the rect and to put
+  // the source right under the last line. A spare line only when the estimate is borderline.
+  const linesAt = (ratio: number) => wrapText(quote, Math.max(10, Math.floor(boxW / (FONT_SIZE * ratio)))).length;
+  const lo = linesAt(WRAP_W_LOW), hi = linesAt(WRAP_W_HIGH);
+  const qLineCount = hi;
+  const quoteH = qLineCount * TEXT_LINE_H + PAD_Y * 2 + (hi !== lo ? TEXT_LINE_H : 0);
+  const srcH = sLines.length * SRC_LINE_H;
   const top = els.length ? (await lowestBottom(els, sh)) + GAP : 200;
-  if (top + quoteH + GAP + srcH > sh - 40) {
+  const srcTop = top + PAD_Y + qLineCount * TEXT_LINE_H + SRC_GAP;
+  if (Math.max(top + quoteH, srcTop + srcH) > sh - 40) {
     throw new Error(
       'This page is full: there is no room left below your notes for another quote. Add a new page, or remove something first.',
     );
   }
 
-  // 1. the quote: a centred TYPE_TEXT box, no underline
+  // 1. the quote: a left-aligned TYPE_TEXT box, no underline
   const createdT: any = await PluginCommAPI.createElement(500); // ElementType.TYPE_TEXT
   if (!createdT?.success || !createdT.result?.uuid) {
     throw new Error(createdT?.error?.message || 'createElement failed.');
@@ -256,10 +313,10 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
       fontSize: FONT_SIZE,
       fontPath: null,
       textContentFull: quote,
-      textRect: { left, top, right, bottom: top + quoteH },
-      textAlign: 1, // 0=left, 1=center, 2=right
+      textRect: { left, top, right: boxRight, bottom: top + quoteH },
+      textAlign: 0, // 0=left, 1=center, 2=right
       textBold: 0,
-      textItalics: 0,
+      textItalics: 1,
       textFrameWidthType: 0,
       textFrameStyle: 0,
       textEditable: 0,
@@ -271,14 +328,13 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
     throw new Error(insT.error?.message || 'Supernote refused the text box.');
   }
 
-  // 2. the source line(s): centred TYPE_LINK, tappable
-  const srcTop = top + quoteH + GAP;
+  // 2. the source line(s): right-aligned TYPE_LINK on the line under the quote, tappable
   for (let i = 0; i < sLines.length; i++) {
-    await insertLinkLine(url, page, sLines[i], srcTop + i * TEXT_LINE_H, sw);
+    await insertLinkLine(url, page, sLines[i], srcTop + i * SRC_LINE_H, right);
   }
 
   // leave the block selected (like a freshly drawn sticker): lasso the area it was inserted into
-  const selRect = { left, top, right, bottom: Math.min(srcTop + srcH, sh - 40) };
+  const selRect = { left, top, right: boxRight, bottom: Math.min(Math.max(top + quoteH, srcTop + srcH), sh - 40) };
   try {
     await PluginCommAPI.lassoElements(selRect);
   } catch {
