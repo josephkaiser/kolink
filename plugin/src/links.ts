@@ -13,7 +13,13 @@ const mod: any = NativeModules.KOLink;
 let koreader: boolean | null = null;
 
 const FONT_SIZE = 28; // the quote
-const SRC_FONT = 25; // the link icon's size (its text is a blank)
+// A link's text renders ~10% larger and heavier than a text box's at the same size (measured on the
+// Nomad: capitals 22px against 20px at 28), so the source is set a step smaller to look the same.
+const SRC_FONT = 25;
+const SRC_LINE_H = Math.round(SRC_FONT * 1.25);
+// Measured on the Nomad: ~13.3px average glyph advance at fontSize 28 (~0.475 x fontSize).
+// Deliberately overestimated so the estimated block is never too narrow.
+const CHAR_W_RATIO = 0.5;
 const TEXT_LINE_H = 33; // measured on the Nomad: 33px line pitch at fontSize 28
 // How the engine actually wraps the quote: measured on the Nomad at fontSize 28, ~12.9px a character.
 // The line count is worked out at a little either side of that; when they disagree the box gets a
@@ -21,6 +27,7 @@ const TEXT_LINE_H = 33; // measured on the Nomad: 33px line pitch at fontSize 28
 const WRAP_W_LOW = 0.45, WRAP_W_HIGH = 0.48;
 const PAD_Y = 12; // breathing room inside the text box rect
 const GAP = 24; // vertical gap between blocks
+const SRC_GAP = 6; // the source on the next line under the quote; its link icon rises a little above the text
 // The toolbar runs down the left edge (~105px on the Nomad): the block starts clear of it.
 const LEFT_MARGIN = 150;
 const RIGHT_MARGIN = 90;
@@ -207,20 +214,38 @@ export function sourceText(name: string): string {
   return `\u2014 ${text}`;
 }
 
-/** The tappable part: a TYPE_LINK showing only its icon (a space for text). */
-async function insertLinkIcon(url: string, page: number, x: number, y: number): Promise<void> {
+function linkWidth(line: string): number {
+  return Math.round(line.length * SRC_FONT * CHAR_W_RATIO) + LINK_ICON_W;
+}
+
+async function insertLinkLine(url: string, page: number, line: string, y: number, right: number): Promise<void> {
   const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
   if (!created?.success || !created.result?.uuid) {
     throw new Error(created?.error?.message || 'createElement failed.');
   }
+  const estW = linkWidth(line);
+  const x = Math.max(LEFT_MARGIN + TEXT_INSET, Math.round(right - estW)); // right-aligned by computed width
   const el = {
     ...created.result,
     pageNum: page,
     layerNum: 0, // links are main-layer only
     link: {
-      category: 0, X: x, Y: y, width: LINK_ICON_W, height: TEXT_LINE_H, page, num: 0, index: 0,
-      style: 0, linkType: 4, destPath: url, destPage: 0,
-      fontSize: SRC_FONT, fullText: ' ', showText: ' ', italic: 0,
+      category: 0, // text link
+      X: x,
+      Y: y,
+      width: estW,
+      height: SRC_LINE_H,
+      page,
+      num: 0,
+      index: 0,
+      style: 0, // solid underline (the only styles the engine accepts are 0/1/2)
+      linkType: 4, // URL
+      destPath: url,
+      destPage: 0,
+      fontSize: SRC_FONT, // without this the link renders with no visible text
+      fullText: line,
+      showText: line,
+      italic: 0,
     },
   };
   const ins: any = await PluginCommAPI.insertPageElements([el], page);
@@ -231,9 +256,9 @@ async function insertLinkIcon(url: string, page: number, x: number, y: number): 
 }
 
 /**
- * Writes the highlight onto the open page as an epigraph: one left-aligned TYPE_TEXT box with the
- * quote and the source ("— Author, Title") on the line under it (the engine wraps it inside the
- * rect), and a TYPE_LINK icon after the source to tap. Everything goes below the lowest element on the page.
+ * Writes the highlight onto the open page as an epigraph: the quote as a left-aligned TYPE_TEXT box
+ * (no underline; the engine wraps it inside the rect), the source line ("— Title") as a
+ * tappable, right-aligned TYPE_LINK on the line under it. Everything goes below the lowest element of any kind on the page.
  */
 export async function writeLink(book: string, title: string, h: Highlight): Promise<void> {
   const url = await linkUrl(book, h);
@@ -246,32 +271,37 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
   const quote = quoteText(h.text);
   const source = sourceText(title || book.slice(book.lastIndexOf('/') + 1));
 
-  // One block, like an epigraph: one text box holds the quote and, on the line under it, the
-  // source, so a lasso can't take one without the other. Only the small link icon after the
-  // source is a separate element (a link can't hold more than one line).
+  // One block, like an epigraph: the quote left-aligned, the source on the line under it, ending
+  // where the quote's longest line ends. The block is only as wide as that (up to the page width).
   const left = LEFT_MARGIN;
   const maxW = sw - RIGHT_MARGIN - left;
-  const body = quote + '\n' + source;
-  const charsIn = (w: number, ratio: number) => Math.max(10, Math.floor(w / (FONT_SIZE * ratio)));
-  const linesOf = (w: number, ratio: number) => quote && source
-    ? wrapText(quote, charsIn(w, ratio)).length + wrapText(source, charsIn(w, ratio)).length : 1;
-  const longest = (w: number, ratio: number) =>
-    Math.max(...[quote, source].flatMap(t => wrapText(t, charsIn(w, ratio))).map(l => l.length)) * FONT_SIZE * ratio;
-  // where the text ends, estimated a little generously (measured ~0.43 x size a character)
-  const textW = Math.min(maxW - LINK_ICON_W, Math.round(longest(maxW - LINK_ICON_W, WRAP_W_LOW)));
+  const longest = (text: string, w: number, ratio: number) =>
+    Math.max(...wrapText(text, Math.max(10, Math.floor(w / (FONT_SIZE * ratio)))).map(l => l.length)) * FONT_SIZE * ratio;
+  const sLines = wrapText(source, Math.max(10, Math.floor((maxW - LINK_ICON_W) / (SRC_FONT * CHAR_W_RATIO))));
+  const srcW = Math.max(...sLines.map(linkWidth));
+  // where the quote's text ends, estimated a little generously (measured ~0.43 x size a character)
+  const textW = Math.min(maxW, Math.round(longest(quote, maxW, WRAP_W_LOW)));
+  const blockW = Math.max(textW, Math.min(maxW, srcW));
+  const right = left + TEXT_INSET + blockW; // where the quote's text ends, and the source with it
   // the box gets some room past the text, so the engine's own wrap keeps the lines we expect
-  const boxRight = Math.min(left + maxW, left + 2 * TEXT_INSET + textW + Math.round(textW * 0.06) + 12);
+  const boxRight = Math.min(left + maxW + TEXT_INSET, right + Math.round(blockW * 0.06) + 12);
   const boxW = boxRight - left - 2 * TEXT_INSET; // the width the engine wraps the text in
-  const lo = linesOf(boxW, WRAP_W_LOW), hi = linesOf(boxW, WRAP_W_HIGH);
-  const boxH = hi * TEXT_LINE_H + PAD_Y * 2 + (hi !== lo ? TEXT_LINE_H : 0);
+  // The engine wraps the text box itself; we estimate its line count to size the rect and to put
+  // the source right under the last line. A spare line only when the estimate is borderline.
+  const linesAt = (ratio: number) => wrapText(quote, Math.max(10, Math.floor(boxW / (FONT_SIZE * ratio)))).length;
+  const lo = linesAt(WRAP_W_LOW), hi = linesAt(WRAP_W_HIGH);
+  const qLineCount = hi;
+  const quoteH = qLineCount * TEXT_LINE_H + PAD_Y * 2 + (hi !== lo ? TEXT_LINE_H : 0);
+  const srcH = sLines.length * SRC_LINE_H;
   const top = els.length ? (await lowestBottom(els, sh)) + GAP : 200;
-  if (top + boxH > sh - 40) {
+  const srcTop = top + PAD_Y + qLineCount * TEXT_LINE_H + SRC_GAP;
+  if (Math.max(top + quoteH, srcTop + srcH) > sh - 40) {
     throw new Error(
       'This page is full: there is no room left below your notes for another quote. Add a new page, or remove something first.',
     );
   }
 
-  // 1. the quote and its source: one left-aligned TYPE_TEXT box, no underline
+  // 1. the quote: a left-aligned TYPE_TEXT box, no underline
   const createdT: any = await PluginCommAPI.createElement(500); // ElementType.TYPE_TEXT
   if (!createdT?.success || !createdT.result?.uuid) {
     throw new Error(createdT?.error?.message || 'createElement failed.');
@@ -283,8 +313,8 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
     textBox: {
       fontSize: FONT_SIZE,
       fontPath: null,
-      textContentFull: body,
-      textRect: { left, top, right: boxRight, bottom: top + boxH },
+      textContentFull: quote,
+      textRect: { left, top, right: boxRight, bottom: top + quoteH },
       textAlign: 0, // 0=left, 1=center, 2=right
       textBold: 0,
       textItalics: 1,
@@ -299,14 +329,13 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
     throw new Error(insT.error?.message || 'Supernote refused the text box.');
   }
 
-  // 2. the link: just the icon, right after the source's last line
-  const srcLines = wrapText(source, charsIn(boxW, WRAP_W_HIGH));
-  const lastW = srcLines[srcLines.length - 1].length * FONT_SIZE * WRAP_W_LOW;
-  const iconY = top + PAD_Y + (hi - 1) * TEXT_LINE_H;
-  await insertLinkIcon(url, page, Math.min(left + maxW, Math.round(left + TEXT_INSET + lastW + 24)), iconY);
+  // 2. the source line(s): right-aligned TYPE_LINK on the line under the quote, tappable
+  for (let i = 0; i < sLines.length; i++) {
+    await insertLinkLine(url, page, sLines[i], srcTop + i * SRC_LINE_H, right);
+  }
 
   // leave the block selected (like a freshly drawn sticker): lasso the area it was inserted into
-  const selRect = { left, top, right: Math.min(sw, boxRight + LINK_ICON_W), bottom: Math.min(top + boxH, sh - 40) };
+  const selRect = { left, top, right: boxRight, bottom: Math.min(Math.max(top + quoteH, srcTop + srcH), sh - 40) };
   try {
     await PluginCommAPI.lassoElements(selRect);
   } catch {
