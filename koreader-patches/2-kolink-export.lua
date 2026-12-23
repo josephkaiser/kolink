@@ -237,7 +237,7 @@ local function handleGotoRequest(ui)
     -- Delete the request whatever happens: a stale one must never fire days later.
     os.remove(GOTO_FILE)
     if not ok or type(req) ~= "table" then
-        logger.warn("kolink: bad goto.lua, ignoring")
+        logger.warn("kolink: bad goto.lua, ignoring:", ok and ("not a table: " .. tostring(req)) or req)
         return
     end
     if req.book ~= ui.document.file then return end -- request is for another book

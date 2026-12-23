@@ -197,6 +197,9 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         s.setSoTimeout(5000);
         InputStream in = s.getInputStream();
         String requestLine = readLine(in);
+        // Log every incoming request up front, before any parsing or opening, so that an empty
+        // logcat genuinely means no request reached the server (rather than one that failed later).
+        Log.i(TAG, "request from " + s.getRemoteSocketAddress() + ": " + requestLine);
         // consume any headers already sent, so closing doesn't cause a TCP RST
         String hdr;
         int n = 0;
@@ -218,25 +221,38 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         }
         String msg;
         boolean book = path.startsWith("/storage/") && !path.contains("..") && isReadableBook(path);
+        OutputStream out = s.getOutputStream();
         if (target.startsWith("/open") && book) {
             try {
                 open(path, xp, page);
-                msg = "<html><head><meta name=viewport content='width=device-width'></head>"
-                        + "<body style='font:40px sans-serif;margin:80px'>Opening in KOReader…"
-                        + "<script>setTimeout(function(){if(history.length>1)history.back();else window.close();},1500);</script>"
-                        + "</body></html>";
+                // Redirect instead of serving a page: einkbro keeps its task alive after the tab
+                // closes and skips loading a URL that is already open in one of its tabs, so if the
+                // tab ever sits on the link's own address, later taps just resume the stale tab and
+                // no request reaches us. A 302 to /done means the tab never rests on the link's
+                // address (verified on the Nomad: 10/10 taps worked at 3s intervals with this,
+                // ~4/5 failed without it once a stale tab existed).
+                out.write(("HTTP/1.0 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
             } catch (Throwable e) {
                 msg = "Couldn't open it: " + e.getMessage();
+                writeResponse(out, msg);
             }
+        } else if (target.startsWith("/done")) {
+            msg = "<html><head><meta name=viewport content='width=device-width'></head>"
+                    + "<body style='font:40px sans-serif;margin:80px'>Opening in KOReader…</body></html>";
+            writeResponse(out, msg);
         } else {
             msg = "KOLink: nothing to open.";
+            writeResponse(out, msg);
         }
+        out.flush();
+    }
+
+    private static void writeResponse(OutputStream out, String msg) throws Exception {
         byte[] b = msg.getBytes(StandardCharsets.UTF_8);
-        OutputStream out = s.getOutputStream();
         out.write(("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + b.length
                 + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         out.write(b);
-        out.flush();
     }
 
     private static String readLine(InputStream in) throws Exception {
@@ -340,8 +356,15 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         b.append("  time = ").append(System.currentTimeMillis() / 1000).append(",\n");
         b.append("}\n");
         File goto_file = new File(dir, "goto.lua");
-        try (FileOutputStream out = new FileOutputStream(goto_file)) {
+        // Write atomically: KOReader reads this file the moment the book opens, and must never see
+        // a half-written one (one 10-tap run logged "bad goto.lua" once; a temp+rename removes any
+        // partial-read window entirely — rename is atomic within a filesystem).
+        File tmp = new File(dir, "goto.lua.tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(b.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        if (!tmp.renameTo(goto_file)) {
+            throw new Exception("Can't install goto.lua (rename failed)");
         }
     }
 
