@@ -38,6 +38,7 @@ you want it. It suits Supernote plugins, which only run when tapped.
 
 ## Rough edges to settle
 
+- PDF links are untested and not supported yet; EPUB highlights are the tested path.
 - The link server lives in the Supernote app's plugin process. If Android kills it, a tap shows a dead
   page until the plugin loads again.
 - Each tap goes through the browser and leaves a tab saying "Opening in KOReader…".

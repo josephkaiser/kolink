@@ -5,7 +5,8 @@ Items are ordered by severity in each section. `file:line` refers to the code as
 
 ## Bugs (fix before calling it working)
 
-- [ ] **PDF links are broken.** `koreader-patches/2-kolink-export.lua:87` exports `pos = a.pos0 or a.pos1`.
+- [ ] **PDF links: untested, not supported yet.** (Owner uses epubs only; keep this here for later.)
+  `koreader-patches/2-kolink-export.lua:87` exports `pos = a.pos0 or a.pos1`.
   For PDFs `pos0` is a table (`{page=, x=, y=}`), so `tostring(pos)` writes `"table: 0x…"`. On the TS side,
   `koreader.ts:90` treats any string that isn't all digits as an xpointer, so every PDF highlight gets
   `xp=table: 0x…` and the jump fails. `koreader.ts` also never reads `a.page`, the only correct field

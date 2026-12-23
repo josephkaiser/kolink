@@ -11,6 +11,39 @@ const log = (...a: any[]) => console.log('KOLink link:', ...a);
 const mod: any = NativeModules.KOLink;
 let koreader: boolean | null = null;
 
+// The note engine renders link text on a single line (no wrap support anywhere in
+// sn-plugin-lib or the trail keys), so long quotes are wrapped here into one
+// TYPE_LINK element per line, stacked vertically.
+const FONT_SIZE = 28;
+// Measured on the Nomad: ~13.3px average glyph advance at fontSize 28 (~0.475 x fontSize).
+// Deliberately overestimated so wrapped lines never overflow their element's underline.
+const CHAR_W_RATIO = 0.5;
+const LINE_H_RATIO = 1.5;
+
+/** Greedy word wrap by estimated character count; hard-splits words longer than a line. */
+function wrapText(text: string, maxChars: number): string[] {
+  const out: string[] = [];
+  for (const para of text.split('\n')) {
+    let line = '';
+    for (const word of para.split(' ')) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (candidate.length <= maxChars) {
+        line = candidate;
+      } else {
+        if (line) out.push(line);
+        let rest = word;
+        while (rest.length > maxChars) {
+          out.push(rest.slice(0, maxChars));
+          rest = rest.slice(maxChars);
+        }
+        line = rest;
+      }
+    }
+    if (line) out.push(line);
+  }
+  return out.length ? out : [text];
+}
+
 /** Whether links can open in KOReader (the native module loaded and KOReader is installed). */
 export async function hasKOReader(): Promise<boolean> {
   if (koreader !== true) {
@@ -80,8 +113,10 @@ export async function writeLink(book: string, h: Highlight): Promise<void> {
   if (!url) {
     throw new Error('KOReader or the link server is not available.');
   }
-  // under the lasso when there is one, otherwise near the top of the page; everything clamped to
-  // the screen, since sizes differ between models (Nomad 1440x1920, Manta 1920x2560, ...)
+  // Place the new link below the last existing link on the page (so repeated inserts stack
+  // downwards instead of piling up on one spot). Lasso the whole page to read the elements;
+  // the post-insert lasso replaces that selection. Sizes differ between models
+  // (Nomad 1440x1920, Manta 1920x2560, ...), so everything is clamped to the screen.
   const sw = Math.max(Dimensions.get('window').width, Dimensions.get('screen').width);
   const sh = Math.max(Dimensions.get('window').height, Dimensions.get('screen').height);
   let rect = {
@@ -91,64 +126,83 @@ export async function writeLink(book: string, h: Highlight): Promise<void> {
     bottom: Math.round(Math.min(260, sh - 80)),
   };
   try {
-    const g: any = await PluginCommAPI.getLassoRect();
-    const r = g?.success ? g.result : null;
-    if (r && typeof r.left === 'number' && r.bottom - r.top > 10) {
-      // sn-plugin-lib's RectSchema requires integer pixels; the lasso can report fractions
-      const left = Math.round(Math.min(Math.max(r.left, 0), sw - 200));
-      const right = Math.round(Math.min(Math.max(r.right, left + 200), sw - 40));
-      const top = Math.round(Math.min(r.bottom + 16, sh - 120));
-      rect = { left, top, right, bottom: Math.round(Math.min(top + 90, sh - 40)) };
+    const sel: any = await PluginCommAPI.lassoElements({
+      left: 0,
+      top: 0,
+      right: Math.round(sw),
+      bottom: Math.round(sh),
+    });
+    if (sel?.success) {
+      const els: any = await PluginCommAPI.getLassoElements();
+      const list = Array.isArray(els?.result) ? els.result : [];
+      const links = list.filter((e: any) => e.type === 600 && e.link);
+      if (links.length) {
+        const bottom = Math.max(...links.map((e: any) => (e.link.Y ?? 0) + (e.link.height ?? 0)));
+        const top = Math.min(bottom + 16, sh - 120);
+        rect = {
+          left: 80,
+          top,
+          right: Math.round(Math.min(1200, sw - 80)),
+          bottom: Math.round(Math.min(top + 90, sh - 40)),
+        };
+      }
     }
   } catch {
-    // no lasso: use the default spot
+    // no lasso support: use the default spot
   }
   const label = h.text; // full highlight text: no truncation, no quotes, no citation
-  // Insert as a real TYPE_LINK element (not inline text): elements can be selected and moved,
-  // like stickers, instead of being fixed in place.
-  const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
-  log('createElement ->', JSON.stringify(created && { success: created.success, uuid: created.result?.uuid }));
-  if (!created?.success || !created.result?.uuid) {
-    throw new Error(created?.error?.message || 'createElement failed.');
-  }
-  const el: any = created.result;
+  // Insert as real TYPE_LINK elements (not inline text): elements can be selected and moved,
+  // like stickers, instead of being fixed in place. The note engine won't wrap link text, so
+  // long quotes become one element per wrapped line, stacked vertically.
+  const maxChars = Math.max(10, Math.floor((rect.right - rect.left) / (FONT_SIZE * CHAR_W_RATIO)));
+  const lines = wrapText(label, maxChars);
+  const lineH = Math.round(FONT_SIZE * LINE_H_RATIO);
   const pageRes: any = await PluginCommAPI.getCurrentPageNum();
   const page = typeof pageRes?.result === 'number' ? pageRes.result : 0;
-  el.pageNum = page;
-  el.layerNum = 0; // links are main-layer only
-  el.link = {
-    category: 0, // text link
-    X: rect.left,
-    Y: rect.top,
-    width: rect.right - rect.left,
-    height: rect.bottom - rect.top,
-    page,
-    num: 0,
-    index: 0,
-    style: 0, // 0=solid underline (no border box), 1=solid border, 2=dashed border
-    linkType: 4, // URL
-    destPath: url,
-    destPage: 0,
-    fontSize: 28, // without this the link renders with no visible text
-    fullText: label,
-    showText: label,
-    italic: 0,
-  };
-  const ins: any = await PluginCommAPI.insertPageElements([el], page);
+  // One createElement per line: the host only accepts uuids it has in its cache
+  // (a random uuid gets "Invalid API parameters"), and sharing one collapses all
+  // lines into a single element.
+  const templates: any[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const created: any = await PluginCommAPI.createElement(600); // ElementType.TYPE_LINK
+    if (!created?.success || !created.result?.uuid) {
+      throw new Error(created?.error?.message || 'createElement failed.');
+    }
+    templates.push(created.result);
+  }
+  const elements = lines.map((line, i) => ({
+    ...templates[i],
+    pageNum: page,
+    layerNum: 0, // links are main-layer only
+    link: {
+      category: 0, // text link
+      X: rect.left,
+      Y: rect.top + i * lineH,
+      width: rect.right - rect.left,
+      height: lineH,
+      page,
+      num: 0,
+      index: 0,
+      style: 0, // 0=solid underline (no border box), 1=solid border, 2=dashed border
+      linkType: 4, // URL
+      destPath: url,
+      destPage: 0,
+      fontSize: FONT_SIZE, // without this the link renders with no visible text
+      fullText: line,
+      showText: line,
+      italic: 0,
+    },
+  }));
+  const ins: any = await PluginCommAPI.insertPageElements(elements, page);
   log('insertPageElements ->', JSON.stringify(ins));
   if (ins && ins.success === false) {
     throw new Error(ins.error?.message || 'Supernote refused the link.');
   }
   // leave the link selected (like a freshly drawn sticker): lasso the area it was inserted into
+  const selRect = { left: rect.left, top: rect.top, right: rect.right, bottom: Math.min(rect.top + lines.length * lineH, sh - 40) };
   try {
-    const sel: any = await PluginCommAPI.lassoElements(rect);
-    log('lasso after insert ->', JSON.stringify(sel));
-    if (sel?.success) {
-      const els: any = await PluginCommAPI.getLassoElements();
-      const list = Array.isArray(els?.result) ? els.result : [];
-      log('lassoed elements:', list.length, JSON.stringify(list.map((e: any) => ({ type: e.type, numInPage: e.numInPage }))));
-    }
-  } catch (e: any) {
-    log('lasso after insert failed:', e?.message || e);
+    await PluginCommAPI.lassoElements(selRect);
+  } catch {
+    // selection is a convenience; failing to select must not fail the insert
   }
 }
