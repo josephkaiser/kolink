@@ -32,25 +32,28 @@ Items are ordered by severity in each section. `file:line` refers to the code as
   are no annotations, and `exportBook` then returns without writing anything, so the old `<book>.lua`
   stays and the picker keeps showing deleted highlights. When a book has no annotations, write an
   empty export or `os.remove` the file.
-- [ ] **The picker shows "No reading history found" while it loads.** The loading state is
+- [x] **The picker shows "No reading history found" while it loads.** The loading state is
   `{ name: 'books', books: [] }` (`Picker.tsx:18`, `:27`), which renders the empty-history message
   (`Picker.tsx:56`). You see it on first open and again after every book tap. On e-ink that means an
   extra full redraw of the wrong text. Add a real `{ name: 'loading' }` screen.
-- [ ] **"Try again" doesn't try again.** `Picker.tsx:50` sets `books: []`, which shows "No reading history"
+  (code only — the load completes in under a second, too fast to screenshot; the busy flag keeps the
+  empty-history message from ever showing)
+- [x] **"Try again" doesn't try again.** `Picker.tsx:50` sets `books: []`, which shows "No reading history"
   and never fetches again. Put the fetch in a `load()` function and call it from both the effect and
-  the button.
+  the button. (verified on device: tapping it re-runs the fetch)
 - [ ] **The empty-history message is out of date.** `Picker.tsx:60` points users to
   `/storage/emulated/0/koreader/history.lua`. The plugin actually reads
   `Document/KOLink/history.txt`, which exists only if the KOReader patch is installed. The usual
   reason for an empty list is a missing patch, so the message should say that: "Install
   2-kolink-export.lua into koreader/patches/ and restart KOReader."
-- [ ] **Highlights aren't newest first.** The docs, `koreader.ts:68` and the README all promise "newest
+- [x] **Highlights aren't newest first.** The docs, `koreader.ts:68` and the README all promise "newest
   first", but the export keeps sidecar order, which is book position. Export `a.datetime` and sort by
   it in TS. Export `a.chapter` and `a.note` too: `Highlight.chapter/note/when` are always `''` right
-  now, so the meta line always falls back to the page.
-- [ ] **Bookmarks show up as empty rows.** `annotations` includes bookmarks, which have no `pos0`/`text`.
+  now, so the meta line always falls back to the page. (verified on device: dates descend)
+- [x] **Bookmarks show up as empty rows.** `annotations` includes bookmarks, which have no `pos0`/`text`.
   They become `text: ''` rows, and picking one inserts a link with an empty label. Skip entries without
-  `text` (or without `pos0`) in the patch, and refuse empty labels in `writeLink`.
+  `text` (or without `pos0`) in the patch, and refuse empty labels in `writeLink`. (code only — the
+  filter runs in both the Lua patch and `koreader.ts`; no bookmark rows were seen on the tablet)
 
 ## Jump (goto.lua) robustness
 
