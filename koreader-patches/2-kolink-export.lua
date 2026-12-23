@@ -179,9 +179,12 @@ local function exportBook(doc_settings)
     local body = collectAnnotations(doc_settings)
     local file = exports[path] or exportFileFor(path)
     if not body then
-        -- No highlights left (all deleted): drop the stale export and its index entry.
+        -- No highlights left (all deleted): drop the stale export and its index entry. Check the
+        -- disk too, so a file left over from an earlier session is cleaned even if this run never
+        -- registered the book in `exports`.
+        local full = OUT_DIR .. "/" .. file
+        if lfs.attributes(full, "mode") == "file" then os.remove(full) end
         if exports[path] then
-            os.remove(OUT_DIR .. "/" .. file)
             exports[path] = nil
             writeIndex()
         end
