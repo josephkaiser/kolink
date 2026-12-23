@@ -229,6 +229,7 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
                 else if (k.equals("page")) try { page = Integer.parseInt(v); } catch (NumberFormatException e) { /* none */ }
             }
         }
+        path = movedBook(path);
         String msg;
         boolean book = path.startsWith("/storage/") && !path.contains("..") && isReadableBook(path);
         OutputStream out = s.getOutputStream();
@@ -310,6 +311,36 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
     private static boolean isReadableBook(String path) {
         String n = path.toLowerCase();
         return n.matches(".*\\.(epub|pdf|mobi|azw|azw3|fb2|djvu|djv|cbz|cbr|txt|md|xhtml|htm|html|chm|zip)$");
+    }
+
+    /** The library on the Nomad (corpus-sync's folder; KOReader's home). */
+    private static final String LIBRARY = "/storage/emulated/0/Document/Library";
+
+    /** Where a linked book is now. Links written into notes keep the path the book had then; when the
+     *  library moved (Dec 2026: Document/cs/ml/x.epub became Document/Library/ML/x.epub) the file is
+     *  found again by its name under LIBRARY. Book names there are unique. Returns the path unchanged
+     *  if it still exists or nothing of that name is found. */
+    static String movedBook(String path) {
+        if (path.isEmpty() || new File(path).exists()) return path;
+        String name = new File(path).getName();
+        String found = findByName(new File(LIBRARY), name, 3);
+        if (found != null) Log.i(TAG, "moved book: " + path + " -> " + found);
+        return found != null ? found : path;
+    }
+
+    private static String findByName(File dir, String name, int depth) {
+        File here = new File(dir, name);
+        if (here.isFile()) return here.getPath();
+        if (depth == 0) return null;
+        File[] subs = dir.listFiles();
+        if (subs == null) return null;
+        for (File d : subs) {
+            if (d.isDirectory() && !d.getName().startsWith(".")) {
+                String f = findByName(d, name, depth - 1);
+                if (f != null) return f;
+            }
+        }
+        return null;
     }
 
     private static void open(String path, String xpointer, int page) throws Exception {
