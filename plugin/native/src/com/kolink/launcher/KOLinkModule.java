@@ -63,13 +63,11 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
     private static final Object SERVE_LOCK = new Object();
     private static boolean serving = false;
     private static CountDownLatch boundLatch = null;
-    private static boolean watchdogStarted = false;
 
     /** Starts the server once; safe to call from anywhere, any number of times. Restarts if the
      *  previous server died (e.g. the host tore down the classloader and took the thread with it). */
     private static void ensureServer() {
         synchronized (SERVE_LOCK) {
-            startWatchdog();
             if (serving && serverSocket != null && !serverSocket.isClosed()) {
                 return;
             }
@@ -95,98 +93,70 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
         }
     }
 
-    /** The host closes the server socket when the plugin view opens or closes (observed on the
-     *  Nomad: "Socket closed" on accept right at those moments). A watchdog re-binds within
-     *  seconds, so a tap on a link always finds the server listening. */
-    private static void startWatchdog() {
-        if (watchdogStarted) {
-            return;
-        }
-        watchdogStarted = true;
-        Thread w = new Thread(new Runnable() {
-            public void run() {
-                while (true) {
-                    try {
-                        Thread.sleep(2000L);
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                    boolean alive;
-                    synchronized (SERVE_LOCK) {
-                        alive = serving && serverSocket != null && !serverSocket.isClosed();
-                    }
-                    if (!alive) {
-                        Log.i(TAG, "link server watchdog: restarting");
-                        ensureServer();
-                    }
-                }
-            }
-        }, "kolink-watchdog");
-        w.setDaemon(true);
-        w.start();
-    }
-
     private static volatile ServerSocket serverSocket;
     /** Identity of the current server generation, so a dying old thread can't clear `serving`. */
     private static volatile Object currentGen;
 
+    /** Backoff between re-bind attempts: 100ms, 200ms, ... capped at 5s. The host closes the
+     *  server socket when the plugin view opens or closes (observed on the Nomad: "Socket closed"
+     *  on accept right at those moments), so the server re-binds itself instead of giving up.
+     *  No timers: the thread sleeps only between failed binds, and blocks on accept() otherwise,
+     *  so an idle tablet sees no wakeups (verified with /proc/<pid>/task/<tid>/schedstat). */
+    private static final long BACKOFF_START_MS = 100;
+    private static final long BACKOFF_MAX_MS = 5000;
+
     private static void runServer() {
-        int attempts = 0;
-        while (attempts < 5) {
+        long backoffMs = BACKOFF_START_MS;
+        while (true) {
             ServerSocket server = null;
             try {
                 server = new ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"));
                 serverSocket = server;
                 Log.i(TAG, "link server on 127.0.0.1:" + PORT);
                 countDownBound();
-                int fails = 0;
-                while (!server.isClosed()) {
-                    Socket s;
-                    try {
-                        s = server.accept();
-                        fails = 0;
-                    } catch (Throwable e) {
-                        // accept failing repeatedly means the socket was closed under us (e.g. the
-                        // host tore down the classloader): give up instead of spinning forever
-                        if (++fails >= 3 || server.isClosed()) {
-                            Log.w(TAG, "link server stopped after repeated accept failures", e);
-                            break;
-                        }
-                        Log.w(TAG, "accept failed, continuing", e);
-                        continue;
-                    }
-                    try {
-                        handle(s);
-                    } catch (Throwable e) {
-                        Log.e(TAG, "link request failed", e);
-                    } finally {
-                        try {
-                            s.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-                return; // closed intentionally
+                backoffMs = BACKOFF_START_MS; // reset after a successful bind
+                serveConnections(server);
+                // returned because the socket was closed under us: fall through and re-bind
             } catch (Throwable e) {
-                Log.e(TAG, "link server attempt " + (attempts + 1) + " failed", e);
-                countDownBound(); // release waiters with no port
-                attempts++;
-                try {
-                    Thread.sleep(1000L * attempts);
-                } catch (InterruptedException ie) {
-                    break;
-                }
+                Log.w(TAG, "link server unavailable (" + e + "), retrying in " + backoffMs + "ms");
+                countDownBound(); // release waiters even though this attempt failed
             } finally {
-                if (server != null) {
-                    try {
-                        server.close();
-                    } catch (Throwable ignored) {
-                    }
-                }
+                closeQuietly(server);
+            }
+            try {
+                Thread.sleep(backoffMs);
+            } catch (InterruptedException e) {
+                return;
+            }
+            backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX_MS);
+        }
+    }
+
+    /** Accepts connections until the socket is closed under us (the host does this when the
+     *  plugin view opens or closes), then returns so the caller can re-bind with backoff. */
+    private static void serveConnections(ServerSocket server) {
+        while (!server.isClosed()) {
+            Socket s;
+            try {
+                s = server.accept();
+            } catch (Throwable e) {
+                Log.i(TAG, "link server socket closed, re-binding: " + e);
+                return;
+            }
+            try {
+                handle(s);
+            } catch (Throwable e) {
+                Log.e(TAG, "link request failed", e);
+            } finally {
+                closeQuietly(s);
             }
         }
-        synchronized (SERVE_LOCK) {
-            serving = false;
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        try {
+            if (c != null) c.close();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -200,7 +170,7 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
 
     /** Resolves the port once the link server is actually listening (0 if it failed to start). */
     @ReactMethod
-    public void linkServer(final Promise p) {
+    public void linkServer(Promise p) {
         ensureServer();
         final CountDownLatch latch = boundLatch;
         Thread t = new Thread(new Runnable() {
@@ -212,7 +182,11 @@ public class KOLinkModule extends ReactContextBaseJavaModule {
                 } catch (InterruptedException e) {
                     // fall through and report what we have
                 }
-                p.resolve(latch != null && latch.getCount() == 0 ? PORT : 0);
+                boolean alive;
+                synchronized (SERVE_LOCK) {
+                    alive = serving && serverSocket != null && !serverSocket.isClosed();
+                }
+                p.resolve(alive ? PORT : 0);
             }
         }, "kolink-port");
         t.setDaemon(true);
