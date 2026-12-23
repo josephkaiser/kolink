@@ -20,21 +20,22 @@ const SRC_LINE_H = Math.round(SRC_FONT * 1.25);
 // Measured on the Nomad: ~13.3px average glyph advance at fontSize 28 (~0.475 x fontSize).
 // Deliberately overestimated so the estimated block is never too narrow.
 const CHAR_W_RATIO = 0.5;
-// Line pitch measured from a wrapped TYPE_TEXT box on the Nomad (~34px at fontSize 28).
-const TEXT_LINE_H = Math.round(FONT_SIZE * 1.25); // 35
+const TEXT_LINE_H = 33; // measured on the Nomad: 33px line pitch at fontSize 28
 // How the engine actually wraps the quote: measured on the Nomad at fontSize 28, ~12.9px a character.
 // The line count is worked out at a little either side of that; when they disagree the box gets a
 // spare line, so the engine's own wrap can't clip the last words.
 const WRAP_W_LOW = 0.45, WRAP_W_HIGH = 0.48;
 const PAD_Y = 12; // breathing room inside the text box rect
 const GAP = 24; // vertical gap between blocks
-const SRC_GAP = 8; // the source sits on the next line under the quote
+const SRC_GAP = 6; // the source on the next line under the quote; its link icon rises a little above the text
 // The toolbar runs down the left edge (~105px on the Nomad): the block starts clear of it.
 const LEFT_MARGIN = 150;
 const RIGHT_MARGIN = 90;
 // A link draws its chain icon over the right end of its own box (~40px, measured on the Nomad):
 // the box is widened by this much so the icon sits past the text, not over it.
 const LINK_ICON_W = 56;
+// A text box sets its text ~18px in from its rect (measured on the Nomad); the source lines up with the text, not the rect.
+const TEXT_INSET = 18;
 
 /** Greedy word wrap by estimated character count; hard-splits words longer than a line. */
 function wrapText(text: string, maxChars: number): string[] {
@@ -223,7 +224,7 @@ async function insertLinkLine(url: string, page: number, line: string, y: number
     throw new Error(created?.error?.message || 'createElement failed.');
   }
   const estW = linkWidth(line);
-  const x = Math.max(LEFT_MARGIN, Math.round(right - estW)); // right-aligned by computed width
+  const x = Math.max(LEFT_MARGIN + TEXT_INSET, Math.round(right - estW)); // right-aligned by computed width
   const el = {
     ...created.result,
     pageNum: page,
@@ -281,10 +282,10 @@ export async function writeLink(book: string, title: string, h: Highlight): Prom
   // where the quote's text ends, estimated a little generously (measured ~0.43 x size a character)
   const textW = Math.min(maxW, Math.round(longest(quote, maxW, WRAP_W_LOW)));
   const blockW = Math.max(textW, Math.min(maxW, srcW));
-  const right = left + blockW;
+  const right = left + TEXT_INSET + blockW; // where the quote's text ends, and the source with it
   // the box gets some room past the text, so the engine's own wrap keeps the lines we expect
-  const boxRight = Math.min(left + maxW, right + Math.round(blockW * 0.06) + 12);
-  const boxW = boxRight - left;
+  const boxRight = Math.min(left + maxW + TEXT_INSET, right + Math.round(blockW * 0.06) + 12);
+  const boxW = boxRight - left - 2 * TEXT_INSET; // the width the engine wraps the text in
   // The engine wraps the text box itself; we estimate its line count to size the rect and to put
   // the source right under the last line. A spare line only when the estimate is borderline.
   const linesAt = (ratio: number) => wrapText(quote, Math.max(10, Math.floor(boxW / (FONT_SIZE * ratio)))).length;
